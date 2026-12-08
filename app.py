@@ -1317,6 +1317,7 @@ def save_confirmation_to_supabase(
     additional_services,
     created_by,
     rooms=None,
+    confirmed_by=None,
 ):
 
     config = get_supabase_config()
@@ -1350,7 +1351,7 @@ def save_confirmation_to_supabase(
         "additional_services": additional_services,
         "status": "CONFIRMED",
         "created_by": created_by,
-        "confirmed_by": created_by,
+        "confirmed_by": confirmed_by or created_by,
     }
 
     try:
@@ -1880,7 +1881,9 @@ def execute_pending_confirmation():
             comments=pending_confirmation["comments"],
             special_requests=pending_confirmation["special_requests"],
             additional_services=pending_confirmation["additional_services"],
-            created_by=logged_email,
+            created_by=(pending_confirmation.get("quoted_by") or "Sin asignar"
+                        if pending_confirmation["quotation_number"] else logged_email),
+            confirmed_by=logged_email,
             rooms=pending_confirmation.get("rooms"),
         )
         
@@ -3808,7 +3811,7 @@ def admin_get_supabase_rows(table, select='*'):
                        'Configure un reporte de Supabase para este volumen.')
 
 
-def admin_normalize_confirmations(raw_rows, legacy_currency='SIN DEFINIR'):
+def admin_normalize_confirmations(raw_rows, legacy_currency='SIN DEFINIR', quote_owners=None):
     """Una confirmación -> N habitaciones, sin sumar dos veces su total."""
     # Si se vuelve a guardar el mismo número, conservar solo el último registro.
     deduplicated = {}
@@ -3884,6 +3887,14 @@ def admin_normalize_confirmations(raw_rows, legacy_currency='SIN DEFINIR'):
                     room['room_gross'] = total_header / len(rooms)
                     room['room_net'] = room['room_gross'] / (1 + TAX_RATE)
 
+        quotation_number = rec.get('quotation_number')
+        if quotation_number:
+            owner = (quote_owners or {}).get(quotation_number)
+            if not owner and rec.get('created_by') != rec.get('confirmed_by'):
+                owner = rec.get('created_by')
+        else:
+            owner = rec.get('created_by') or rec.get('confirmed_by')
+
         bookings.append({
             'confirmation_number': conf_number,
             'quotation_number': rec.get('quotation_number'),
@@ -3891,7 +3902,7 @@ def admin_normalize_confirmations(raw_rows, legacy_currency='SIN DEFINIR'):
             'arrival': arrival,
             'departure': departure,
             'booking_date': booking_date,
-            'created_by': str(rec.get('confirmed_by') or rec.get('created_by') or 'Sin asignar'),
+            'created_by': str(owner or 'Sin asignar'),
             'payment_status': str(rec.get('payment_status') or 'Sin dato'),
             'deposit': admin_number(rec.get('first_night_amount')),
             'balance_due': admin_number(rec.get('balance_due')),
@@ -3931,6 +3942,7 @@ def admin_allocate(bookings, period_mode):
             if period_mode != 'Mes de estancia':
                 allocations.append({
                     **base,
+                    'report_date': month_day,
                     'month': month_day.strftime('%Y-%m') if month_day else 'Sin fecha',
                     'room_nights': room['nights'],
                     'room_gross': room['room_gross'],
@@ -3944,6 +3956,7 @@ def admin_allocate(bookings, period_mode):
                     night_date = book['arrival'] + timedelta(days=n)
                     allocations.append({
                         **base,
+                        'report_date': night_date,
                         'month': night_date.strftime('%Y-%m'),
                         'room_nights': 1,
                         'room_gross': room['room_gross'] / duration,
@@ -3954,6 +3967,7 @@ def admin_allocate(bookings, period_mode):
             else:
                 allocations.append({
                     **base,
+                    'report_date': None,
                     'month': 'Sin fecha',
                     'room_nights': room['nights'],
                     'room_gross': room['room_gross'],
@@ -4354,6 +4368,30 @@ def admin_quote_details(rows):
     } for q in rows]
 
 
+def admin_period_rows(rows, date_field, key, label):
+    mode = st.radio('Periodo del reporte', ['Por mes o año', 'Rango de fechas'],
+                    horizontal=True, key=f'{key}_mode')
+    dates = [row[date_field] for row in rows if row[date_field]]
+    left, right = st.columns(2)
+    if mode == 'Rango de fechas':
+        latest = max(dates) if dates else datetime.now(ZoneInfo('America/Mazatlan')).date()
+        start = left.date_input(f'Desde ({label})', latest.replace(day=1), key=f'{key}_from')
+        end = right.date_input(f'Hasta ({label})', latest, key=f'{key}_to')
+        if end < start:
+            st.warning('La fecha final debe ser igual o posterior a la inicial.')
+            return []
+        return [row for row in rows if row[date_field] and start <= row[date_field] <= end]
+
+    years = sorted({str(day.year) for day in dates}, reverse=True)
+    year = left.selectbox(f'Año de {label}', ['Todos'] + years, index=1 if years else 0,
+                          key=f'{key}_year')
+    month = right.selectbox(f'Mes de {label}', ['Todos'] + [f'{i:02d}' for i in range(1, 13)],
+                            format_func=admin_month_option, key=f'{key}_month')
+    return [row for row in rows
+            if (year == 'Todos' or (row[date_field] and str(row[date_field].year) == year))
+            and (month == 'Todos' or (row[date_field] and f'{row[date_field].month:02d}' == month))]
+
+
 def admin_show_quotation_dashboard():
     """Seguimiento de cotizaciones independientemente del revenue confirmado."""
     st.subheader('Cotizaciones | Seguimiento comercial')
@@ -4396,19 +4434,10 @@ def admin_show_quotation_dashboard():
         report_quotes, duplicates_omitted = quotes, []
 
     # Los filtros se derivan de COTIZACIONES, no de confirmaciones.
-    available_years = sorted({str(q['created_at'].year) for q in report_quotes if q['created_at']}, reverse=True)
-    col1, col2, col3 = st.columns(3)
-    with col1:
-        qyear = st.selectbox('Año de cotización', ['Todos'] + available_years,
-                             index=1 if available_years else 0, key='aq_year')
-    with col2:
-        qmonth = st.selectbox('Mes de cotización', ['Todos'] + [f'{x:02d}' for x in range(1,13)],
-                              format_func=admin_month_option, key='aq_month')
-    with col3:
-        qcurrency = st.selectbox('Moneda de cotizaciones (sin conversión)',
-                                 ['Todas'] + sorted({q['currency'] for q in report_quotes}),
-                                 key='aq_currency',
-                                 help='Todas muestra el volumen, pero no suma importes de monedas distintas.')
+    period_quotes = admin_period_rows(report_quotes, 'created_at', 'aq', 'cotización')
+    qcurrency = st.selectbox('Moneda de cotizaciones (sin conversión)',
+                             ['Todas'] + sorted({q['currency'] for q in report_quotes}),
+                             key='aq_currency')
 
     col4, col5, col6 = st.columns(3)
     with col4:
@@ -4421,10 +4450,8 @@ def admin_show_quotation_dashboard():
         qsearch = st.text_input('Buscar cotización o huésped',
                                 placeholder='Número, nombre o correo', key='aq_search').strip().casefold()
 
-    filtered = [q for q in report_quotes
-                if (qyear == 'Todos' or (q['created_at'] and str(q['created_at'].year) == qyear))
-                and (qmonth == 'Todos' or (q['created_at'] and f'{q["created_at"].month:02d}' == qmonth))
-                and (qcurrency == 'Todas' or q['currency'] == qcurrency)
+    filtered = [q for q in period_quotes
+                if (qcurrency == 'Todas' or q['currency'] == qcurrency)
                 and (qagent == 'Todos' or q['created_by'] == qagent)
                 and (qstatus == 'Todos' or q['status'] == qstatus)
                 and (not qsearch or qsearch in ' '.join([
@@ -4498,8 +4525,11 @@ def admin_show_quotation_dashboard():
 def admin_show_revenue_dashboard():
     try:
         confirmations = admin_get_supabase_rows('confirmations')
+        quote_owners = {q['quotation_number']: q['created_by']
+                        for q in admin_get_supabase_rows('quotations')
+                        if q.get('quotation_number') and q.get('created_by')}
     except Exception as exc:
-        st.error('No fue posible consultar las confirmaciones en Supabase.')
+        st.error('No fue posible consultar las confirmaciones y sus cotizaciones en Supabase.')
         st.code(str(exc))
         return
 
@@ -4514,7 +4544,7 @@ def admin_show_revenue_dashboard():
         help='Las confirmaciones anteriores a este módulo no guardaban su moneda. '
              'Selecciona USD o MXN únicamente si puedes corroborarlo.',
     )
-    bookings, removed_count = admin_normalize_confirmations(confirmations, legacy_choice)
+    bookings, removed_count = admin_normalize_confirmations(confirmations, legacy_choice, quote_owners)
     if not bookings:
         st.info('No hay confirmaciones vigentes para analizar.')
         return
@@ -4531,6 +4561,7 @@ def admin_show_revenue_dashboard():
     with filter1:
         period_mode = st.selectbox(
             'Agrupar por', ['Mes de confirmación', 'Mes de llegada', 'Mes de estancia'],
+            format_func=lambda mode: 'Fecha de venta (confirmación)' if mode == 'Mes de confirmación' else mode,
             help='Mes de estancia prorratea el importe de alojamiento entre las noches de cada mes. '
                  'Los servicios se asignan al mes de llegada.',
         )
@@ -4548,26 +4579,17 @@ def admin_show_revenue_dashboard():
         st.info('No hay datos en esta combinación de filtros.')
         return
 
-    month_values = sorted({row['month'] for row in all_allocations if row['month'] != 'Sin fecha'})
-    years = sorted({m[:4] for m in month_values}, reverse=True)
-    filter4, filter5, filter6 = st.columns(3)
-    with filter4:
-        year = st.selectbox('Año', ['Todos'] + years,
-            index=1 if years else 0)
-    with filter5:
-        month = st.selectbox('Mes', ['Todos'] + [f'{i:02d}' for i in range(1, 13)],
-            format_func=admin_month_option)
-    with filter6:
-        agents = sorted({b['created_by'] for b in currency_bookings})
-        agent = st.selectbox('Agente', ['Todos'] + agents)
+    date_label = {'Mes de confirmación': 'venta', 'Mes de llegada': 'llegada',
+                  'Mes de estancia': 'estancia'}[period_mode]
+    period_rows = admin_period_rows(all_allocations, 'report_date', 'revenue', date_label)
+    agents = sorted({b['created_by'] for b in currency_bookings})
+    agent = st.selectbox('Agente', ['Todos'] + agents)
 
     room_types = sorted({r['room_type'] for b in currency_bookings for r in b['rooms']})
     room_type = st.selectbox('Categoría de habitación', ['Todas'] + room_types)
 
-    allocations = [a for a in all_allocations
-                   if (year == 'Todos' or a['month'][:4] == year)
-                   and (month == 'Todos' or a['month'][5:7] == month)
-                   and (agent == 'Todos' or a['created_by'] == agent)
+    allocations = [a for a in period_rows
+                   if (agent == 'Todos' or a['created_by'] == agent)
                    and (room_type == 'Todas' or a['room_type'] == room_type)]
     if not allocations:
         st.info('No hay confirmaciones para estos filtros.')
@@ -7178,6 +7200,7 @@ elif app_mode == "Confirm Quotation":
                     "quotation_number": selected_quote[
                         "quotation_number"
                     ],
+                    "quoted_by": selected_quote.get("created_by"),
                     "guest_name": selected_quote["guest_name"],
                     "guest_email": selected_quote["guest_email"],
                     "arrival": selected_quote["arrival"],
