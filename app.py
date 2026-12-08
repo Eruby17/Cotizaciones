@@ -3811,6 +3811,18 @@ def admin_get_supabase_rows(table, select='*'):
                        'Configure un reporte de Supabase para este volumen.')
 
 
+SELLER_NAMES = {
+    "reservations@casadorada.com": "Eruby Rivera",
+    "reservations3@casadorada.com": "Galilea Nafarrete",
+    "reservationscd@casadorada.com": "Olivia Castorena",
+}
+
+
+def admin_seller_name(email):
+    address = str(email or "").strip()
+    return SELLER_NAMES.get(address.casefold(), address or "Sin asignar")
+
+
 def admin_normalize_confirmations(raw_rows, legacy_currency='SIN DEFINIR', quote_owners=None):
     """Una confirmación -> N habitaciones, sin sumar dos veces su total."""
     # Si se vuelve a guardar el mismo número, conservar solo el último registro.
@@ -3902,7 +3914,7 @@ def admin_normalize_confirmations(raw_rows, legacy_currency='SIN DEFINIR', quote
             'arrival': arrival,
             'departure': departure,
             'booking_date': booking_date,
-            'created_by': str(owner or 'Sin asignar'),
+            'created_by': admin_seller_name(owner),
             'payment_status': str(rec.get('payment_status') or 'Sin dato'),
             'deposit': admin_number(rec.get('first_night_amount')),
             'balance_due': admin_number(rec.get('balance_due')),
@@ -4279,7 +4291,7 @@ def admin_normalize_quotations(raw_rows, confirmed_bookings):
             'created_at': created,
             'created_timestamp': admin_quotation_datetime(rec.get('created_at')),
             'month': created.strftime('%Y-%m') if created else 'Sin fecha',
-            'created_by': str(rec.get('created_by') or 'Sin asignar'),
+            'created_by': admin_seller_name(rec.get('created_by')),
             'arrival': arrival,
             'departure': departure,
             'nights': nights,
@@ -4537,56 +4549,57 @@ def admin_show_revenue_dashboard():
         st.info('Todavía no se encuentran confirmaciones guardadas en Supabase.')
         return
 
-    st.markdown('### Configuración del reporte')
-    legacy_choice = st.selectbox(
-        'Moneda de confirmaciones antiguas sin moneda guardada',
-        ['SIN DEFINIR', 'USD', 'MXN'], index=0,
-        help='Las confirmaciones anteriores a este módulo no guardaban su moneda. '
-             'Selecciona USD o MXN únicamente si puedes corroborarlo.',
-    )
-    bookings, removed_count = admin_normalize_confirmations(confirmations, legacy_choice, quote_owners)
-    if not bookings:
-        st.info('No hay confirmaciones vigentes para analizar.')
-        return
-    if any(b['currency'] == 'SIN DEFINIR' for b in bookings):
-        st.warning('Hay registros históricos sin identificación de moneda. '
-                   'Se muestran separados; no se suman como USD o MXN sin tu autorización.')
-    if any(b['currency'] == 'MIXTA' for b in bookings):
-        st.error('Hay confirmaciones con habitaciones en diferentes monedas; '
-                 'están separadas en MIXTA y requieren revisión manual.')
-    if removed_count:
-        st.caption(f'{removed_count} registros repetidos o no confirmados no se contabilizaron.')
-
-    filter1, filter2, filter3 = st.columns(3)
-    with filter1:
-        period_mode = st.selectbox(
-            'Agrupar por', ['Mes de confirmación', 'Mes de llegada', 'Mes de estancia'],
-            format_func=lambda mode: 'Fecha de venta (confirmación)' if mode == 'Mes de confirmación' else mode,
-            help='Mes de estancia prorratea el importe de alojamiento entre las noches de cada mes. '
-                 'Los servicios se asignan al mes de llegada.',
+    st.subheader('Ventas confirmadas')
+    with st.expander('Filtros del reporte', expanded=False):
+        legacy_choice = st.selectbox(
+            'Moneda de confirmaciones antiguas sin moneda guardada',
+            ['SIN DEFINIR', 'USD', 'MXN'], index=0,
+            help='Las confirmaciones anteriores a este módulo no guardaban su moneda. '
+                 'Selecciona USD o MXN únicamente si puedes corroborarlo.',
         )
-    with filter2:
-        currencies = sorted({b['currency'] for b in bookings})
-        currency = st.selectbox('Moneda del reporte (sin conversión)', currencies,
-            index=currencies.index('USD') if 'USD' in currencies else 0)
-    with filter3:
-        source = st.selectbox('Origen', ['Todos', 'Cotización', 'Manual'])
+        bookings, removed_count = admin_normalize_confirmations(confirmations, legacy_choice, quote_owners)
+        if not bookings:
+            st.info('No hay confirmaciones vigentes para analizar.')
+            return
+        if any(b['currency'] == 'SIN DEFINIR' for b in bookings):
+            st.warning('Hay registros históricos sin identificación de moneda. '
+                       'Se muestran separados; no se suman como USD o MXN sin tu autorización.')
+        if any(b['currency'] == 'MIXTA' for b in bookings):
+            st.error('Hay confirmaciones con habitaciones en diferentes monedas; '
+                     'están separadas en MIXTA y requieren revisión manual.')
+        if removed_count:
+            st.caption(f'{removed_count} registros repetidos o no confirmados no se contabilizaron.')
 
-    currency_bookings = [b for b in bookings if b['currency'] == currency and
-                         (source == 'Todos' or b['source'] == source)]
-    all_allocations = admin_allocate(currency_bookings, period_mode)
-    if not all_allocations:
-        st.info('No hay datos en esta combinación de filtros.')
-        return
+        filter1, filter2, filter3 = st.columns(3)
+        with filter1:
+            period_mode = st.selectbox(
+                'Agrupar por', ['Mes de confirmación', 'Mes de llegada', 'Mes de estancia'],
+                format_func=lambda mode: 'Fecha de venta (confirmación)' if mode == 'Mes de confirmación' else mode,
+                help='Mes de estancia prorratea el importe de alojamiento entre las noches de cada mes. '
+                     'Los servicios se asignan al mes de llegada.',
+            )
+        with filter2:
+            currencies = sorted({b['currency'] for b in bookings})
+            currency = st.selectbox('Moneda del reporte (sin conversión)', currencies,
+                index=currencies.index('USD') if 'USD' in currencies else 0)
+        with filter3:
+            source = st.selectbox('Origen', ['Todos', 'Cotización', 'Manual'])
 
-    date_label = {'Mes de confirmación': 'venta', 'Mes de llegada': 'llegada',
-                  'Mes de estancia': 'estancia'}[period_mode]
-    period_rows = admin_period_rows(all_allocations, 'report_date', 'revenue', date_label)
-    agents = sorted({b['created_by'] for b in currency_bookings})
-    agent = st.selectbox('Agente', ['Todos'] + agents)
+        currency_bookings = [b for b in bookings if b['currency'] == currency and
+                             (source == 'Todos' or b['source'] == source)]
+        all_allocations = admin_allocate(currency_bookings, period_mode)
+        if not all_allocations:
+            st.info('No hay datos en esta combinación de filtros.')
+            return
 
-    room_types = sorted({r['room_type'] for b in currency_bookings for r in b['rooms']})
-    room_type = st.selectbox('Categoría de habitación', ['Todas'] + room_types)
+        date_label = {'Mes de confirmación': 'venta', 'Mes de llegada': 'llegada',
+                      'Mes de estancia': 'estancia'}[period_mode]
+        period_rows = admin_period_rows(all_allocations, 'report_date', 'revenue', date_label)
+        agents = sorted({b['created_by'] for b in currency_bookings})
+        agent = st.selectbox('Agente', ['Todos'] + agents)
+
+        room_types = sorted({r['room_type'] for b in currency_bookings for r in b['rooms']})
+        room_type = st.selectbox('Categoría de habitación', ['Todas'] + room_types)
 
     allocations = [a for a in period_rows
                    if (agent == 'Todos' or a['created_by'] == agent)
@@ -4601,25 +4614,34 @@ def admin_show_revenue_dashboard():
     room_nights = sum(a['room_nights'] for a in allocations)
     unique_confs = {a['confirmation_number'] for a in allocations}
     unique_rooms = {a['room_key'] for a in allocations}
-    incomplete_service_rooms = {a['room_key'] for a in allocations if a['services_unquantified']}
-
-    st.divider()
-    metrics = st.columns(4)
-    metrics[0].metric('Revenue habitaciones (neto)', money(revenue_net, currency))
-    metrics[1].metric('Revenue habitaciones (con impuestos)', money(revenue_gross, currency))
-    metrics[2].metric('Noches habitación', f'{room_nights:,}')
-    metrics[3].metric('ADR neto', money(revenue_net / room_nights if room_nights else 0, currency))
-    metrics2 = st.columns(4)
-    metrics2[0].metric('Confirmaciones', f'{len(unique_confs):,}')
-    metrics2[1].metric('Habitaciones', f'{len(unique_rooms):,}')
-    metrics2[2].metric('Servicios con precio registrado', money(ancillary, currency))
-    metrics2[3].metric('Valor total registrado', money(revenue_gross + ancillary, currency))
-    st.caption(
-        f"Noches promedio por habitación en el periodo: "
-        f"{room_nights / len(unique_rooms):.1f} noches. "
-        f"Ingreso promedio por confirmación en el periodo: "
-        f"{money((revenue_gross + ancillary) / len(unique_confs), currency)}."
-    )
+    if st.session_state.get('revenue_mode') == 'Rango de fechas':
+        period_label = (f"{st.session_state['revenue_from']:%d/%m/%Y} – "
+                        f"{st.session_state['revenue_to']:%d/%m/%Y}")
+    else:
+        year = st.session_state.get('revenue_year', 'Todos')
+        month = st.session_state.get('revenue_month', 'Todos')
+        period_label = ' · '.join([
+            'Todos los meses' if month == 'Todos' else admin_month_option(month),
+            'Todos los años' if year == 'Todos' else year,
+        ])
+    st.caption(f'Fecha de {date_label} · {period_label} · {currency} · '
+               f'Agente: {agent} · Origen: {source} · Categoría: {room_type}')
+    st.markdown('#### Resumen del periodo')
+    primary = st.columns(3)
+    primary[0].metric('Reservas vendidas', f'{len(unique_confs):,}')
+    primary[1].metric('Ingreso neto de hospedaje', money(revenue_net, currency))
+    primary[2].metric('ADR neto', money(revenue_net / room_nights if room_nights else 0, currency))
+    with st.expander('Desglose de habitaciones, servicios y promedios'):
+        rooms = st.columns(3)
+        rooms[0].metric('Habitaciones', f'{len(unique_rooms):,}')
+        rooms[1].metric('Noches habitación', f'{room_nights:,}')
+        rooms[2].metric('Noches promedio por habitación', f'{room_nights / len(unique_rooms):.1f}')
+        amounts = st.columns(3)
+        amounts[0].metric('Hospedaje con impuestos', money(revenue_gross, currency))
+        amounts[1].metric('Servicios registrados', money(ancillary, currency))
+        amounts[2].metric('Valor total registrado', money(revenue_gross + ancillary, currency))
+        st.caption(f'Ingreso promedio por confirmación: '
+                   f'{money((revenue_gross + ancillary) / len(unique_confs), currency)}.')
 
     if currency in ('SIN DEFINIR', 'MIXTA'):
         st.warning('Los importes de este reporte NO tienen moneda verificada; revisa '
@@ -4631,8 +4653,8 @@ def admin_show_revenue_dashboard():
     detail_rows = admin_confirmation_detail(allocations)
 
     st.divider()
-    tab_months, tab_rooms, tab_agents, tab_detail = st.tabs([
-        'Mensual', 'Categorías', 'Agentes', 'Reservaciones',
+    tab_agents, tab_months, tab_rooms, tab_detail = st.tabs([
+        'Ventas por vendedor', 'Mensual', 'Categorías', 'Reservaciones',
     ])
 
     with tab_months:
@@ -4649,9 +4671,42 @@ def admin_show_revenue_dashboard():
         admin_download_csv('Descargar reporte por categoría CSV', category_rows,
             'casa_dorada_categorias.csv', 'admin_rooms_csv')
     with tab_agents:
-        st.subheader('Producción por agente')
-        st.dataframe(pd.DataFrame(agent_rows), hide_index=True, use_container_width=True)
-        admin_download_csv('Descargar reporte por agente CSV', agent_rows,
+        st.subheader('¿Quién vende más?')
+        choices = ['Reservas vendidas', 'Ingreso neto de hospedaje']
+        if currency in ('SIN DEFINIR', 'MIXTA'):
+            choices = choices[:1]
+        measure = st.radio('Comparar por', choices, horizontal=True, key='sales_rank_measure')
+        field = 'Confirmaciones' if measure == 'Reservas vendidas' else 'Revenue neto'
+        ranked = sorted(agent_rows, key=lambda row: (-row[field], row['Agente'].casefold()))
+        chart_rows = [{'Vendedor': row['Agente'], 'Valor': row[field],
+                       'Etiqueta': (f"{row[field]:,}" if field == 'Confirmaciones'
+                                    else money(row[field], currency))}
+                      for row in ranked]
+        st.caption('Cada confirmación cuenta una vez por vendedor, aunque incluya varias habitaciones.'
+                   if field == 'Confirmaciones' else
+                   f'Hospedaje antes de impuestos, expresado en {currency}.')
+        st.vega_lite_chart(spec={
+            'data': {'values': chart_rows},
+            'height': {'step': 34},
+            'encoding': {
+                'y': {'field': 'Vendedor', 'type': 'nominal', 'title': None,
+                      'sort': [row['Vendedor'] for row in chart_rows],
+                      'axis': {'labelLimit': 230}},
+                'x': {'field': 'Valor', 'type': 'quantitative',
+                      'title': measure if field == 'Confirmaciones' else f'{measure} ({currency})',
+                      'scale': {'zero': True},
+                      'axis': {'tickMinStep': 1} if field == 'Confirmaciones' else {}},
+                'tooltip': [{'field': 'Vendedor'}, {'field': 'Etiqueta', 'title': measure}],
+            },
+            'layer': [
+                {'mark': {'type': 'bar', 'color': '#197C83', 'height': 16}},
+                {'mark': {'type': 'text', 'align': 'left', 'dx': 5},
+                 'encoding': {'text': {'field': 'Etiqueta'}}},
+            ],
+            'padding': {'left': 4, 'right': 85, 'top': 6, 'bottom': 4},
+        }, use_container_width=True)
+        st.dataframe(pd.DataFrame(ranked), hide_index=True, use_container_width=True)
+        admin_download_csv('Descargar reporte por agente CSV', ranked,
             'casa_dorada_agentes.csv', 'admin_agents_csv')
     with tab_detail:
         st.subheader('Confirmaciones incluidas en el reporte')
