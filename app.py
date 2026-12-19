@@ -5379,9 +5379,6 @@ def admin_show_revenue_dashboard(bookings, removed_count, selected_quotes):
         st.subheader('Evolución mensual')
         st.caption('Una operación puede aparecer en varios meses si tiene confirmaciones o noches '
                    'en meses distintos. No sumes los conteos mensuales para obtener operaciones únicas.')
-        st.bar_chart(pd.DataFrame(monthly_rows).set_index('Mes')[
-            ['Revenue habitaciones neto', 'Revenue habitaciones con impuestos']
-        ])
         st.dataframe(pd.DataFrame(monthly_rows), hide_index=True, use_container_width=True)
         admin_download_csv('Descargar reporte mensual CSV', monthly_rows,
             'casa_dorada_revenue_mensual.csv', 'admin_monthly_csv')
