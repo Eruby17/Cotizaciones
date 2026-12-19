@@ -3764,45 +3764,106 @@ def upsell_insert(table, payload):
 
 
 def upsell_email_content(kind, data):
-    if kind == "upgrade":
-        subject = f"Room Upgrade Confirmation | {data['confirmation_number']}"
-        details = f"""
-        <p><b>Confirmation Number:</b> {html_escape(data['confirmation_number'])}</p>
-        <p><b>Guest:</b> {html_escape(data['guest_name'])}</p>
-        <p><b>Stay:</b> {data['arrival']} to {data['departure']} ({data['nights']} nights)</p>
-        <p><b>Original Room:</b> {html_escape(data['original_room_type'])}</p>
-        <p><b>Upgraded Room:</b> {html_escape(data['upgraded_room_type'])}</p>
-        <p><b>Upgrade charge per night before tax:</b> ${data['charge_per_night']:,.2f} USD</p>
-        <p><b>Upgrade total before tax:</b> ${data['subtotal']:,.2f} USD</p>
-        <p><b>Tax (30%):</b> ${data['tax_amount']:,.2f} USD</p>
-        <p><b>Total upgrade charge:</b> <b>${data['grand_total']:,.2f} USD</b></p>
+    is_upgrade = kind == "upgrade"
+    title = "Room Upgrade Confirmation" if is_upgrade else "All Inclusive Confirmation"
+    subject = f"{title} | {data['confirmation_number']}"
+
+    def detail_row(label, value, last=False):
+        border = "" if last else "border-bottom:1px solid #e2e8f0;"
+        return f"""
+        <tr>
+            <td style="padding:12px 15px; width:45%; color:#64748b; font-size:13px; font-weight:bold; text-align:left; {border}">{label}</td>
+            <td style="padding:12px 15px; color:#0f172a; font-size:14px; font-weight:bold; text-align:right; {border}">{value}</td>
+        </tr>"""
+
+    rows = "".join([
+        detail_row("Guest", html_escape(data['guest_name'])),
+        detail_row("Arrival", html_escape(format_date_email(data['arrival'], "en"))),
+        detail_row("Departure", html_escape(format_date_email(data['departure'], "en"))),
+        detail_row("Nights", str(data['nights']), last=True),
+    ])
+
+    if is_upgrade:
+        service_title = "Room Upgrade Details"
+        service_rows = "".join([
+            detail_row("Original Room", html_escape(data['original_room_type'])),
+            detail_row("Upgraded Room", html_escape(data['upgraded_room_type'])),
+            detail_row("Upgrade Charge per Night (Taxes Included)", f"${data['charge_per_night']:,.2f} USD", last=True),
+        ])
+        price_rows = f"""
+            <tr><td style="padding:7px 0;color:#555;font-size:14px;">Upgrade Subtotal</td><td style="padding:7px 0;text-align:right;color:#222;font-size:14px;">${data['subtotal']:,.2f} USD</td></tr>
+            <tr><td style="padding:7px 0;color:#555;font-size:14px;">Tax Included (30%)</td><td style="padding:7px 0;text-align:right;color:#222;font-size:14px;">${data['tax_amount']:,.2f} USD</td></tr>
         """
-        plain = (f"Confirmation Number: {data['confirmation_number']}\nGuest: {data['guest_name']}\n"
-                 f"Stay: {data['arrival']} to {data['departure']} ({data['nights']} nights)\n"
-                 f"Original Room: {data['original_room_type']}\nUpgraded Room: {data['upgraded_room_type']}\n"
-                 f"Upgrade charge per night before tax: ${data['charge_per_night']:,.2f} USD\n"
-                 f"Subtotal: ${data['subtotal']:,.2f} USD\nTax (30%): ${data['tax_amount']:,.2f} USD\n"
-                 f"Total upgrade charge: ${data['grand_total']:,.2f} USD")
+        total_label = "Total Upgrade Charge"
+        total = data['grand_total']
+        benefit_section = ""
+        plain_price = (f"Upgrade Subtotal: ${data['subtotal']:,.2f} USD\nTax Included (30%): ${data['tax_amount']:,.2f} USD\n")
+        plain_service = (f"Original Room: {data['original_room_type']}\nUpgraded Room: {data['upgraded_room_type']}\n"
+                         f"Upgrade Charge per Night (Taxes Included): ${data['charge_per_night']:,.2f} USD\n")
     else:
-        subject = f"All Inclusive Confirmation | {data['confirmation_number']}"
-        benefits = "".join(f"<li>{html_escape(item)}</li>" for item in data['benefits'])
-        details = f"""
-        <p><b>Confirmation Number:</b> {html_escape(data['confirmation_number'])}</p>
-        <p><b>Guest:</b> {html_escape(data['guest_name'])}</p>
-        <p><b>Stay:</b> {data['arrival']} to {data['departure']} ({data['nights']} nights)</p>
-        <p><b>Number of guests:</b> {data['people']}</p>
-        <p><b>Rate per person per night:</b> ${data['rate_per_person']:,.2f} USD</p>
-        <p><b>Package total before tax:</b> ${data['subtotal']:,.2f} USD</p>
-        <p><b>Tax (30%):</b> ${data['tax_amount']:,.2f} USD</p>
-        <p><b>Total All Inclusive:</b> <b>${data['grand_total']:,.2f} USD</b></p>
-        <h3>Package Benefits</h3><ul>{benefits}</ul>
+        service_title = "All Inclusive Package Details"
+        service_rows = "".join([
+            detail_row("Number of Guests", str(data['people'])),
+            detail_row("Rate per Person per Night (Taxes Included)", f"${data['rate_per_person']:,.2f} USD", last=True),
+        ])
+        # The All Inclusive rate is already tax-inclusive. Do not add the 30% tax again.
+        price_rows = f"<tr><td style=\"padding:7px 0;color:#555;font-size:14px;\">Package Subtotal</td><td style=\"padding:7px 0;text-align:right;color:#222;font-size:14px;\">${data['subtotal']:,.2f} USD</td></tr><tr><td style=\"padding:7px 0;color:#555;font-size:14px;\">Tax Included (30%)</td><td style=\"padding:7px 0;text-align:right;color:#222;font-size:14px;\">${data['tax_amount']:,.2f} USD</td></tr>"
+        total_label = "Total All Inclusive (Taxes Included)"
+        total = data['grand_total']
+        benefits = "".join(f"<li style=\"margin-bottom:7px;color:#444;font-size:14px;line-height:1.5;\">{html_escape(item)}</li>" for item in data['benefits'])
+        benefit_section = f"""
+        <div style="color:#1f4f78;font-size:15px;font-weight:bold;margin-top:20px;margin-bottom:8px;">Package Benefits</div>
+        <ul style="padding-left:22px;margin-top:8px;margin-bottom:15px;">{benefits}</ul>
         """
-        plain = (f"Confirmation Number: {data['confirmation_number']}\nGuest: {data['guest_name']}\n"
-                 f"Stay: {data['arrival']} to {data['departure']} ({data['nights']} nights)\n"
-                 f"Guests: {data['people']}\nRate per person per night: ${data['rate_per_person']:,.2f} USD\n"
-                 f"Subtotal: ${data['subtotal']:,.2f} USD\nTax (30%): ${data['tax_amount']:,.2f} USD\n"
-                 f"Total All Inclusive: ${data['grand_total']:,.2f} USD\n\nBenefits:\n- " + "\n- ".join(data['benefits']))
-    html = f"<div style='font-family:Arial,sans-serif;color:#222'><p>Dear Guest,</p><p>We are pleased to confirm the following additional service at Casa Dorada Los Cabos.</p>{details}<p>Warm regards,<br>Reservations Department<br>Casa Dorada Los Cabos Resort & Spa</p></div>"
+        plain_price = f"Package Subtotal: ${data['subtotal']:,.2f} USD\nTax Included (30%): ${data['tax_amount']:,.2f} USD\n"
+        plain_service = f"Number of Guests: {data['people']}\nRate per Person per Night (Taxes Included): ${data['rate_per_person']:,.2f} USD\n"
+
+    notes_html = ""
+    if data.get("comments"):
+        notes_html = f"""
+        <div style="color:#1f4f78;font-size:14px;font-weight:bold;margin-top:18px;margin-bottom:6px;">Additional Information</div>
+        <div style="color:#555;font-size:13px;line-height:1.5;">{html_escape(data['comments'])}</div>
+        """
+
+    html = f"""<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
+<body style="margin:0;padding:0;background:#f3f4f6;font-family:Arial,Helvetica,sans-serif;">
+<table width="100%" cellpadding="0" cellspacing="0" border="0"><tr><td align="left" style="padding:30px 10px;">
+<table width="600" cellpadding="0" cellspacing="0" border="0" style="width:600px;max-width:100%;background:#ffffff;border:1px solid #dddddd;">
+<tr><td style="background:#ffffff;padding:25px 35px 15px 35px;"><img src="{EMAIL_LOGO_URL}" alt="Casa Dorada" style="max-width:220px;width:100%;height:auto;display:block;"></td></tr>
+<tr><td style="padding:15px 35px 5px 35px;text-align:left;">
+<div style="color:#1f4f78;font-size:25px;font-weight:bold;">{title}</div>
+<div style="color:#222;font-size:16px;font-weight:bold;margin-top:5px;">Confirmation Number: {html_escape(data['confirmation_number'])}</div>
+</td></tr>
+<tr><td style="padding:15px 35px 10px 35px;text-align:left;">
+<p style="color:#333;font-size:15px;line-height:1.6;margin:0 0 12px;">Dear {html_escape(data['guest_name'])},</p>
+<p style="color:#555;font-size:14px;line-height:1.6;margin:0;">We are pleased to confirm the following additional service at Casa Dorada Los Cabos.</p>
+</td></tr>
+<tr><td style="padding:20px 35px;text-align:left;">
+<div style="color:#1f4f78;font-size:19px;font-weight:bold;margin-bottom:12px;">Reservation Details</div>
+<table width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;margin-bottom:18px;">{rows}</table>
+<div style="color:#1f4f78;font-size:15px;font-weight:bold;margin:18px 0 10px;">{service_title}</div>
+<table width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;">{service_rows}</table>
+{benefit_section}
+<div style="margin-top:18px;padding:15px;background:#f5f7fa;border-radius:6px;">
+<table width="100%" cellpadding="0" cellspacing="0" border="0">{price_rows}
+<tr><td style="border-top:1px solid #d8dee7;padding-top:11px;color:#1f4f78;font-size:17px;font-weight:bold;text-align:left;">{total_label}</td>
+<td style="border-top:1px solid #d8dee7;padding-top:11px;color:#1f4f78;font-size:20px;font-weight:bold;text-align:right;">${total:,.2f} USD</td></tr>
+</table></div>
+{notes_html}
+</td></tr>
+<tr><td style="background:#1f4f78;padding:22px 30px;text-align:left;color:#ffffff;font-size:13px;line-height:1.5;">Warm regards,<br><strong>Reservations Department</strong><br>Casa Dorada Los Cabos Resort &amp; Spa<br>Av. del Pescador s/n, Cabo San Lucas, B.C.S.</td></tr>
+</table></td></tr></table></body></html>"""
+
+    plain = (f"{title.upper()}\nConfirmation Number: {data['confirmation_number']}\n\n"
+             f"Dear {data['guest_name']},\n\nReservation Details\nArrival: {format_date_email(data['arrival'], 'en')}\n"
+             f"Departure: {format_date_email(data['departure'], 'en')}\nNights: {data['nights']}\n"
+             f"{plain_service}{plain_price}Total: ${total:,.2f} USD\n")
+    if not is_upgrade:
+        plain += "\nPackage Benefits:\n- " + "\n- ".join(data['benefits'])
+    if data.get("comments"):
+        plain += f"\n\nAdditional Information: {data['comments']}"
+    plain += "\n\nWarm regards,\nReservations Department\nCasa Dorada Los Cabos Resort & Spa"
     return subject, html, plain
 
 
@@ -3817,92 +3878,101 @@ def render_upsell_form(kind):
         st.warning("Please sign in with your @casadorada.com account.")
         return
 
-    # Keep the same dark visual language and section-based layout used by
-    # Manual Confirmation. Arrival and departure are deliberately aligned
-    # side by side, in chronological order.
+    # Dates are intentionally outside a Streamlit form so the stay length
+    # recalculates immediately whenever either date changes.
     st.markdown("## Guest & Stay Information")
-    with st.form(f"{kind}_confirmation_form"):
-        guest_col1, guest_col2 = st.columns(2)
-        with guest_col1:
-            confirmation_number = st.text_input(
-                "Confirmation Number", key=f"{kind}_conf"
-            )
-            guest_name = st.text_input("Guest Name", key=f"{kind}_guest")
-        with guest_col2:
-            guest_email = st.text_input("Guest Email", key=f"{kind}_email")
-
-        date_col1, date_col2 = st.columns(2)
-        with date_col1:
-            arrival = st.date_input(
-                "Arrival", value=date.today(), key=f"{kind}_arrival"
-            )
-        with date_col2:
-            departure = st.date_input(
-                "Departure", value=date.today() + timedelta(days=1),
-                key=f"{kind}_departure"
-            )
-
-        nights = (departure - arrival).days
-        st.metric("Nights", max(nights, 0))
-
-        st.divider()
-        if is_upgrade:
-            st.markdown("## Upgrade Information")
-            room_col1, room_col2 = st.columns(2)
-            room_options = list(ROOM_TYPES.keys())
-            with room_col1:
-                original_room = st.selectbox(
-                    "Original Room Type", room_options, key="upgrade_original"
-                )
-            with room_col2:
-                upgraded_room = st.selectbox(
-                    "Upgraded Room Type", room_options,
-                    key="upgrade_new", index=min(1, len(room_options) - 1)
-                )
-            charge = st.number_input(
-                "Upgrade Charge Per Night (Before Tax)", min_value=0.0,
-                value=0.0, step=10.0, format="%.2f", key="upgrade_charge"
-            )
-            subtotal = float(charge) * max(nights, 0)
-            tax_amount = subtotal * TAX_RATE
-            grand_total = subtotal + tax_amount
-            amount_col1, amount_col2, amount_col3 = st.columns(3)
-            amount_col1.metric("Subtotal", f"${subtotal:,.2f} USD")
-            amount_col2.metric("Tax (30%)", f"${tax_amount:,.2f} USD")
-            amount_col3.metric("Upgrade Total", f"${grand_total:,.2f} USD")
-        else:
-            st.markdown("## All Inclusive Package")
-            ai_col1, ai_col2 = st.columns(2)
-            with ai_col1:
-                people = st.number_input(
-                    "Number of Guests", min_value=1, max_value=30,
-                    value=2, step=1, key="ai_people"
-                )
-            with ai_col2:
-                rate = st.number_input(
-                    "Rate Per Person Per Night (USD)", min_value=0.0,
-                    value=float(AI_DEFAULT_RATE), step=1.0,
-                    format="%.2f", key="ai_rate"
-                )
-            subtotal = float(rate) * int(people) * max(nights, 0)
-            tax_amount = subtotal * TAX_RATE
-            grand_total = subtotal + tax_amount
-            amount_col1, amount_col2, amount_col3 = st.columns(3)
-            amount_col1.metric("Subtotal", f"${subtotal:,.2f} USD")
-            amount_col2.metric("Tax (30%)", f"${tax_amount:,.2f} USD")
-            amount_col3.metric("All Inclusive Total", f"${grand_total:,.2f} USD")
-            st.markdown("### Package Benefits")
-            benefits_text = st.text_area(
-                "Benefits (one per line)", value="\n".join(AI_DEFAULT_BENEFITS),
-                height=170, key="ai_benefits"
-            )
-
-        st.divider()
-        st.markdown("## Additional Information")
-        notes = st.text_area("Comments / Notes", key=f"{kind}_notes")
-        submitted = st.form_submit_button(
-            "Continue to Confirmation", use_container_width=True
+    guest_col1, guest_col2 = st.columns(2)
+    with guest_col1:
+        confirmation_number = st.text_input(
+            "Confirmation Number", key=f"{kind}_conf"
         )
+        guest_name = st.text_input("Guest Name", key=f"{kind}_guest")
+    with guest_col2:
+        guest_email = st.text_input("Guest Email", key=f"{kind}_email")
+
+    date_col1, date_col2 = st.columns(2)
+    with date_col1:
+        arrival = st.date_input(
+            "Arrival", value=date.today(), key=f"{kind}_arrival"
+        )
+    # If arrival is moved beyond the previously selected departure, move
+    # departure forward before rendering its widget so the date range stays valid.
+    departure_key = f"{kind}_departure"
+    if st.session_state.get(departure_key) is not None and st.session_state[departure_key] <= arrival:
+        st.session_state[departure_key] = arrival + timedelta(days=1)
+    with date_col2:
+        departure = st.date_input(
+            "Departure", value=date.today() + timedelta(days=1),
+            key=departure_key, min_value=arrival + timedelta(days=1)
+        )
+
+    nights = (departure - arrival).days
+    if nights > 0:
+        st.info(f"**Total Nights:** {nights}")
+    else:
+        st.warning("Departure date must be after arrival date.")
+
+    st.divider()
+    if is_upgrade:
+        st.markdown("## Upgrade Information")
+        room_col1, room_col2 = st.columns(2)
+        room_options = list(ROOM_TYPES.keys())
+        with room_col1:
+            original_room = st.selectbox(
+                "Original Room Type", room_options, key="upgrade_original"
+            )
+        with room_col2:
+            upgraded_room = st.selectbox(
+                "Upgraded Room Type", room_options,
+                key="upgrade_new", index=min(1, len(room_options) - 1)
+            )
+        charge = st.number_input(
+            "Upgrade Charge Per Night (Taxes Included)", min_value=0.0,
+            value=0.0, step=10.0, format="%.2f", key="upgrade_charge"
+        )
+        grand_total = float(charge) * max(nights, 0)
+        # The amount entered already includes the 30% tax. Extract the
+        # pre-tax amount and the tax portion included in the total.
+        subtotal = grand_total / (1 + TAX_RATE)
+        tax_amount = grand_total - subtotal
+        amount_col1, amount_col2, amount_col3 = st.columns(3)
+        amount_col1.metric("Subtotal Before Tax", f"${subtotal:,.2f} USD")
+        amount_col2.metric("Tax Included (30%)", f"${tax_amount:,.2f} USD")
+        amount_col3.metric("Total Upgrade", f"${grand_total:,.2f} USD")
+    else:
+        st.markdown("## All Inclusive Package")
+        ai_col1, ai_col2 = st.columns(2)
+        with ai_col1:
+            people = st.number_input(
+                "Number of Guests", min_value=1, max_value=30,
+                value=2, step=1, key="ai_people"
+            )
+        with ai_col2:
+            rate = st.number_input(
+                "Rate Per Person Per Night (Taxes Included)", min_value=0.0,
+                value=float(AI_DEFAULT_RATE), step=1.0,
+                format="%.2f", key="ai_rate"
+            )
+        grand_total = float(rate) * int(people) * max(nights, 0)
+        subtotal = grand_total / (1 + TAX_RATE)
+        tax_amount = grand_total - subtotal
+        amount_col1, amount_col2, amount_col3 = st.columns(3)
+        amount_col1.metric("Subtotal Before Tax", f"${subtotal:,.2f} USD")
+        amount_col2.metric("Tax Included (30%)", f"${tax_amount:,.2f} USD")
+        amount_col3.metric("All Inclusive Total", f"${grand_total:,.2f} USD")
+        st.markdown("### Package Benefits")
+        benefits_text = st.text_area(
+            "Benefits (one per line)", value="\n".join(AI_DEFAULT_BENEFITS),
+            height=170, key="ai_benefits"
+        )
+
+    st.divider()
+    st.markdown("## Additional Information")
+    notes = st.text_area("Comments / Notes", key=f"{kind}_notes")
+    submitted = st.button(
+        "Continue to Confirmation", use_container_width=True,
+        key=f"{kind}_continue"
+    )
 
     if not submitted:
         return
@@ -3958,13 +4028,17 @@ def render_upsell_preview(kind):
         st.write(f"**Room:** {data['original_room_type']} → {data['upgraded_room_type']}")
         st.write(f"**Upgrade per night:** ${data['charge_per_night']:,.2f}")
     else:
-        st.write(f"**Guests:** {data['people']}  |  **Rate per person/night:** ${data['rate_per_person']:,.2f}")
+        st.write(f"**Guests:** {data['people']}  |  **Rate per person/night (taxes included):** ${data['rate_per_person']:,.2f}")
         with st.expander("Package Benefits"):
             for benefit in data['benefits']:
                 st.write(f"• {benefit}")
-    st.write(f"Subtotal: **${data['subtotal']:,.2f}**")
-    st.write(f"Tax (30%): **${data['tax_amount']:,.2f}**")
-    st.markdown(f"### Total: ${data['grand_total']:,.2f} USD")
+        st.write(f"Subtotal before tax: **${data['subtotal']:,.2f} USD**")
+        st.write(f"Tax included (30%): **${data['tax_amount']:,.2f} USD**")
+        st.markdown(f"### Total All Inclusive (taxes included): ${data['grand_total']:,.2f} USD")
+    if kind == "upgrade":
+        st.write(f"Subtotal before tax: **${data['subtotal']:,.2f} USD**")
+        st.write(f"Tax included (30%): **${data['tax_amount']:,.2f} USD**")
+        st.markdown(f"### Total Upgrade (taxes included): ${data['grand_total']:,.2f} USD")
     subject, html, plain = upsell_email_content(kind, data)
     col1, col2, col3 = st.columns(3)
     with col1:
