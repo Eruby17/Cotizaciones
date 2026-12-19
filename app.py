@@ -4397,7 +4397,7 @@ def admin_get_supabase_rows(table, select='*'):
             'select': select,
             'limit': str(size),
             'offset': str(offset),
-            'order': 'created_at.asc',
+            'order': 'created_at.asc,id.asc',
         }
         response = requests.get(
             endpoint, headers=get_supabase_headers(),
@@ -4430,16 +4430,23 @@ def admin_normalize_confirmations(raw_rows, legacy_currency='SIN DEFINIR', quote
     """Una confirmación -> N habitaciones, sin sumar dos veces su total."""
     # Si se vuelve a guardar el mismo número, conservar solo el último registro.
     deduplicated = {}
-    for row in raw_rows:
-        if str(row.get('status') or 'CONFIRMED').upper() != 'CONFIRMED':
-            continue
-        conf_number = str(row.get('confirmation_number') or row.get('id') or '')
+    earliest = datetime.min.replace(tzinfo=timezone.utc)
+    def version_key(row):
+        return (admin_quotation_datetime(row.get('updated_at') or row.get('created_at')) or earliest,
+                admin_number(row.get('id')))
+    for row in sorted(raw_rows, key=version_key):
+        conf_number = str(row.get('confirmation_number') or '').strip()
         if not conf_number:
-            continue
+            # Do not discard legacy records just because no confirmation number was saved.
+            if row.get('id') is None:
+                continue
+            conf_number = f"ID:{row['id']}"
         deduplicated[conf_number] = row
 
     bookings = []
     for conf_number, rec in deduplicated.items():
+        if str(rec.get('status') or 'CONFIRMED').strip().upper() != 'CONFIRMED':
+            continue
         arrival = admin_date(rec.get('arrival'))
         departure = admin_date(rec.get('departure'))
         booking_date = admin_created_date(rec.get('created_at'))
@@ -4449,7 +4456,7 @@ def admin_normalize_confirmations(raw_rows, legacy_currency='SIN DEFINIR', quote
         if fallback_nights <= 0:
             fallback_nights = 1
 
-        saved_rooms = admin_json(rec.get('rooms'), [])
+        saved_rooms = [r for r in admin_json(rec.get('rooms'), []) if isinstance(r, dict)]
         if not saved_rooms:
             saved_rooms = [{
                 'room_type': rec.get('room_type') or 'Sin categoría',
@@ -4458,10 +4465,6 @@ def admin_normalize_confirmations(raw_rows, legacy_currency='SIN DEFINIR', quote
                 'rate_per_night': rec.get('rate_per_night'),
                 'selected_services': [],
             }]
-        saved_rooms = [r for r in saved_rooms if isinstance(r, dict)]
-        if not saved_rooms:
-            continue
-
         identified = {str(r.get('currency')).upper() for r in saved_rooms
                       if r.get('currency') in ('USD', 'MXN')}
         currency = ('MIXTA' if len(identified) > 1 else
@@ -4502,7 +4505,7 @@ def admin_normalize_confirmations(raw_rows, legacy_currency='SIN DEFINIR', quote
                     room['room_gross'] = total_header / len(rooms)
                     room['room_net'] = room['room_gross'] / (1 + TAX_RATE)
 
-        quotation_number = rec.get('quotation_number')
+        quotation_number = str(rec.get('quotation_number') or '').strip() or None
         if quotation_number:
             owner = (quote_owners or {}).get(quotation_number)
             if not owner and rec.get('created_by') != rec.get('confirmed_by'):
@@ -4512,7 +4515,7 @@ def admin_normalize_confirmations(raw_rows, legacy_currency='SIN DEFINIR', quote
 
         bookings.append({
             'confirmation_number': conf_number,
-            'quotation_number': rec.get('quotation_number'),
+            'quotation_number': quotation_number,
             'guest_name': rec.get('guest_name') or '',
             'arrival': arrival,
             'departure': departure,
@@ -4525,14 +4528,16 @@ def admin_normalize_confirmations(raw_rows, legacy_currency='SIN DEFINIR', quote
             'currency': currency,
             'rooms': rooms,
         })
-    return bookings, len(raw_rows) - len(deduplicated)
+    return bookings, len(raw_rows) - len(bookings)
 
 
 def admin_allocate(bookings, period_mode):
     """Registro por cuarto y mes. Mes de estancia reparte según noches ocupadas."""
     allocations = []
     for book in bookings:
-        if period_mode == 'Mes de llegada':
+        if period_mode == 'Mes de cotización':
+            month_day = book.get('quote_created_at')
+        elif period_mode == 'Mes de llegada':
             month_day = book['arrival']
         else:
             month_day = book['booking_date']
@@ -4540,6 +4545,8 @@ def admin_allocate(bookings, period_mode):
             base = {
                 'confirmation_number': book['confirmation_number'],
                 'quotation_number': book['quotation_number'],
+                'quotation_group': book.get('quotation_group'),
+                'sale_key': book.get('sale_key', ('confirmacion', book['confirmation_number'])),
                 'guest_name': book['guest_name'],
                 'arrival': book['arrival'],
                 'departure': book['departure'],
@@ -4621,17 +4628,42 @@ def admin_month_option(value):
         return value
 
 
+def admin_add_sales_counts(target, row):
+    key = row['sale_key']
+    target['Ventas'].add(key)
+    field = {'Cotización': 'Ventas de cotizaciones', 'Manual': 'Ventas manuales',
+             'Cotización sin registro': 'Ventas sin cotización localizada'}[row['source']]
+    target[field].add(key)
+
+
+def admin_finish_sales_counts(target):
+    for field in ('Ventas', 'Ventas de cotizaciones', 'Ventas manuales', 'Ventas sin cotización localizada'):
+        target[field] = len(target[field])
+
+
+def admin_sales_counts(allocations):
+    totals = {field: set() for field in ('Ventas', 'Ventas de cotizaciones', 'Ventas manuales',
+                                         'Ventas sin cotización localizada')}
+    for row in allocations:
+        admin_add_sales_counts(totals, row)
+    admin_finish_sales_counts(totals)
+    return totals
+
+
 def admin_monthly_summary(allocations):
     monthly = {}
     for a in allocations:
         key = a['month']
         target = monthly.setdefault(key, {
-            'Mes': admin_month_label(key), 'Confirmaciones': set(), 'Habitaciones': set(),
+            'Mes': admin_month_label(key), 'Ventas': set(), 'Ventas de cotizaciones': set(),
+            'Ventas manuales': set(), 'Ventas sin cotización localizada': set(),
+            'Confirmaciones': set(), 'Habitaciones': set(),
             'Noches habitación': 0, 'Revenue habitaciones neto': 0.0,
             'Impuestos alojamiento': 0.0, 'Revenue habitaciones con impuestos': 0.0,
             'Servicios registrados': 0.0, 'Revenue total registrado': 0.0,
             'ADR neto': 0.0,
         })
+        admin_add_sales_counts(target, a)
         target['Confirmaciones'].add(a['confirmation_number'])
         target['Habitaciones'].add(a['room_key'])
         target['Noches habitación'] += a['room_nights']
@@ -4643,6 +4675,7 @@ def admin_monthly_summary(allocations):
     result = []
     for m in sorted(monthly):
         row = dict(monthly[m])
+        admin_finish_sales_counts(row)
         row['Confirmaciones'] = len(row['Confirmaciones'])
         row['Habitaciones'] = len(row['Habitaciones'])
         nights = row['Noches habitación']
@@ -4656,10 +4689,13 @@ def admin_table(allocations, group_field, label):
     for row in allocations:
         key = row[group_field]
         agg = groups.setdefault(key, {
-            label: key, 'Confirmaciones': set(), 'Habitaciones': set(),
+            label: key, 'Ventas': set(), 'Ventas de cotizaciones': set(),
+            'Ventas manuales': set(), 'Ventas sin cotización localizada': set(),
+            'Confirmaciones': set(), 'Habitaciones': set(),
             'Noches habitación': 0, 'Revenue neto': 0.0,
             'Revenue con impuestos': 0.0, 'Servicios registrados': 0.0,
         })
+        admin_add_sales_counts(agg, row)
         agg['Confirmaciones'].add(row['confirmation_number'])
         agg['Habitaciones'].add(row['room_key'])
         agg['Noches habitación'] += row['room_nights']
@@ -4668,6 +4704,7 @@ def admin_table(allocations, group_field, label):
         agg['Servicios registrados'] += row['services']
     values = []
     for group in groups.values():
+        admin_finish_sales_counts(group)
         group['Confirmaciones'] = len(group['Confirmaciones'])
         group['Habitaciones'] = len(group['Habitaciones'])
         nights = group['Noches habitación']
@@ -4683,6 +4720,7 @@ def admin_confirmation_detail(allocations):
         v = result.setdefault(key, {
             'Confirmación': key,
             'Cotización': a['quotation_number'] or '',
+            'Cotización agrupada (venta)': a.get('quotation_group') or '',
             'Huésped': a['guest_name'],
             'Fecha confirmación': str(a['booking_date'] or ''),
             'Llegada': str(a['arrival'] or ''),
@@ -4760,7 +4798,7 @@ def admin_normalize_guest_name(value):
 
 
 def admin_deduplicate_quotations(quotations, days=5):
-    """Mantiene la más reciente de cada huésped en una ventana real de 5 días.
+    """Agrupa versiones del mismo huésped y estancia en una ventana real de 5 días.
 
     Se compara cada versión antigua contra una versión CONSERVADA más reciente,
     evitando agrupar cotizaciones separadas por más de 5 días mediante cadenas.
@@ -4784,7 +4822,15 @@ def admin_deduplicate_quotations(quotations, days=5):
         if name and timestamp:
             for representative in by_guest.get(name, []):
                 difference = representative['created_timestamp'] - timestamp
-                if timedelta(0) <= difference <= window:
+                same_stay = all(not quotation.get(field) or not representative.get(field)
+                                or quotation[field] == representative[field]
+                                for field in ('arrival', 'departure'))
+                distinct_sales = (quotation['confirmed'] and representative['confirmed']
+                                  and not (set(quotation['linked_bookings'])
+                                           & set(representative['linked_bookings'])))
+                same_eligibility = quotation['excluded'] == representative['excluded']
+                if (timedelta(0) <= difference <= window and same_stay
+                        and not distinct_sales and same_eligibility):
                     newer = representative
                     break
 
@@ -4792,6 +4838,7 @@ def admin_deduplicate_quotations(quotations, days=5):
             representative = dict(quotation)
             representative['versions_grouped'] = 1
             representative['omitted_numbers'] = []
+            representative['linked_bookings'] = dict(quotation['linked_bookings'])
             kept.append(representative)
             if name and timestamp:
                 by_guest.setdefault(name, []).append(representative)
@@ -4813,13 +4860,13 @@ def admin_deduplicate_quotations(quotations, days=5):
         if quotation['confirmed']:
             if not newer['confirmed']:
                 newer['status'] = 'Confirmada (otra versión en 5 días)'
+                # Keep sales credit with the agent of the actually converted quote,
+                # even when a later unconverted version was retained.
+                newer['created_by'] = quotation['created_by']
             newer['confirmed'] = True
             newer['excluded'] = False
-            ids = set(filter(None, (s.strip() for s in
-                      newer['confirmation_numbers'].split(','))))
-            ids.update(filter(None, (s.strip() for s in
-                       quotation['confirmation_numbers'].split(','))))
-            newer['confirmation_numbers'] = ', '.join(sorted(ids))
+            newer['linked_bookings'].update(quotation['linked_bookings'])
+            newer['confirmation_numbers'] = ', '.join(sorted(newer['linked_bookings']))
     return kept, omitted
 
 
@@ -4829,7 +4876,10 @@ def admin_normalize_quotations(raw_rows, confirmed_bookings):
     for b in confirmed_bookings:
         qn = str(b.get('quotation_number') or '').strip()
         if qn:
-            linked.setdefault(qn, set()).add(b['confirmation_number'])
+            linked.setdefault(qn, {})[b['confirmation_number']] = {
+                'rooms': len(b['rooms']),
+                'room_nights': sum(r['nights'] for r in b['rooms']),
+            }
 
     # En el improbable caso de duplicados, conservar la última versión.
     unique = {}
@@ -4906,11 +4956,57 @@ def admin_normalize_quotations(raw_rows, confirmed_bookings):
             'option_count': len(options),
             'room_types': ', '.join(dict.fromkeys(str(o.get('room_type') or 'Sin categoría') for o in options)),
             'reference_option_1': first_total,
-            'confirmation_numbers': ', '.join(sorted(linked.get(qn, set()))),
+            'confirmation_numbers': ', '.join(sorted(linked.get(qn, {}))),
+            'linked_bookings': dict(linked.get(qn, {})),
         })
     earliest = datetime.min.replace(tzinfo=timezone.utc)
     return sorted(quotations, key=lambda q: (q['created_timestamp'] or earliest,
                                             q['quotation_number']), reverse=True)
+
+
+def admin_commercial_data(quotes_raw, confirmations_raw, remove_duplicates=True):
+    # The same grouping, seller and IDs drive both Admin tabs.
+    owners = {str(q['quotation_number']).strip(): q['created_by'] for q in quotes_raw
+              if q.get('quotation_number') and q.get('created_by')}
+    bookings, removed_count = admin_normalize_confirmations(confirmations_raw, quote_owners=owners)
+    quotes = admin_normalize_quotations(quotes_raw, bookings)
+    report_quotes, omitted = (admin_deduplicate_quotations(quotes) if remove_duplicates
+                             else (quotes, []))
+    by_number = {}
+    for q in report_quotes:
+        for qn in [q['quotation_number'], *q.get('omitted_numbers', [])]:
+            by_number[qn] = q
+    for booking in bookings:
+        q = by_number.get(booking['quotation_number'])
+        if q:
+            booking.update({
+                'quotation_group': q['quotation_number'],
+                'quote_created_at': q['created_at'],
+                'sale_key': ('cotizacion', q['quotation_number']),
+                'created_by': q['created_by'],
+                'source': 'Cotización',
+            })
+        else:
+            booking.update({
+                'quotation_group': None,
+                'quote_created_at': None,
+                'sale_key': ('confirmacion', booking['confirmation_number']),
+                'source': 'Cotización sin registro' if booking['quotation_number'] else 'Manual',
+            })
+    return report_quotes, bookings, omitted, removed_count
+
+
+def admin_quote_sales_counts(quotes):
+    linked = {}
+    for q in quotes:
+        linked.update(q.get('linked_bookings', {}))
+    return {
+        'quotes': len(quotes),
+        'converted': sum(bool(q['confirmed']) for q in quotes),
+        'confirmations': len(linked),
+        'rooms': sum(b['rooms'] for b in linked.values()),
+        'room_nights': sum(b['room_nights'] for b in linked.values()),
+    }
 
 
 def admin_quote_summary(rows, group_by):
@@ -4922,6 +5018,9 @@ def admin_quote_summary(rows, group_by):
             '_key': key,
             'Cotizaciones': 0,
             'Confirmadas': 0,
+            'Confirmaciones generadas': 0,
+            'Habitaciones vendidas': 0,
+            'Noches habitación vendidas': 0,
             'Sin confirmar': 0,
             'Enviadas sin confirmar': 0,
             'Cotizadas / borrador': 0,
@@ -4932,6 +5031,10 @@ def admin_quote_summary(rows, group_by):
         result['Cotizaciones'] += 1
         if q['confirmed']:
             result['Confirmadas'] += 1
+            linked = q['linked_bookings']
+            result['Confirmaciones generadas'] += len(linked)
+            result['Habitaciones vendidas'] += sum(b['rooms'] for b in linked.values())
+            result['Noches habitación vendidas'] += sum(b['room_nights'] for b in linked.values())
         elif q['excluded']:
             if q['status'] == 'Prueba':
                 result['Pruebas'] += 1
@@ -4979,6 +5082,10 @@ def admin_quote_details(rows):
         'Categorías cotizadas': q['room_types'],
         'Moneda': q['currency'],
         'Alojamiento opción 1 con impuestos (no vendido)': q['reference_option_1'],
+        'Venta vinculada': int(q['confirmed']),
+        'Confirmaciones generadas': len(q['linked_bookings']),
+        'Habitaciones vendidas': sum(b['rooms'] for b in q['linked_bookings'].values()),
+        'Noches habitación vendidas': sum(b['room_nights'] for b in q['linked_bookings'].values()),
         'Confirmación(es)': q['confirmation_numbers'],
     } for q in rows]
 
@@ -5007,46 +5114,16 @@ def admin_period_rows(rows, date_field, key, label):
             and (month == 'Todos' or (row[date_field] and f'{row[date_field].month:02d}' == month))]
 
 
-def admin_show_quotation_dashboard():
-    """Seguimiento de cotizaciones independientemente del revenue confirmado."""
+def admin_show_quotation_dashboard(report_quotes, duplicates_omitted):
     st.subheader('Cotizaciones | Seguimiento comercial')
-    st.caption('Se muestran las cotizaciones confirmadas y las no confirmadas. '
-               'Su valor ofrecido NO se contabiliza como revenue. '
-               'Cada número de cotización cuenta una sola vez, incluso con varias opciones.')
-    try:
-        quotes_raw = admin_get_supabase_rows('quotations')
-    except Exception as exc:
-        st.error('No fue posible consultar las cotizaciones en Supabase.')
-        st.code(str(exc))
-        return
-    try:
-        confirmed_raw = admin_get_supabase_rows('confirmations')
-        confirmed_bookings, _ = admin_normalize_confirmations(confirmed_raw)
-    except Exception as exc:
-        st.error('No se pudieron comprobar las confirmaciones; la conversión no puede calcularse.')
-        st.code(str(exc))
-        return
-    quotes = admin_normalize_quotations(quotes_raw, confirmed_bookings)
-    if not quotes:
+    st.caption('Cada cotización representa una oportunidad de venta. Una cotización confirmada '
+               'cuenta como una venta vinculada, aunque genere varias habitaciones o confirmaciones. '
+               'Las opciones ofrecidas no son necesariamente habitaciones vendidas.')
+    if not report_quotes:
         st.info('Todavía no hay cotizaciones guardadas en Supabase.')
-        return
-
-    remove_duplicates = st.checkbox(
-        'Excluir cotizaciones duplicadas del reporte (mismo huésped en 5 días)',
-        value=True,
-        key='aq_dedup_five_days',
-        help='Se conserva la cotización más reciente por nombre de huésped en cada '
-             'ventana de 5 días (120 horas). Ignora mayúsculas, acentos y '
-             'espacios. No se elimina ningún registro de Supabase. '
-             'Una confirmación de una versión anterior cuenta como conversión del grupo.',
-    )
-    if remove_duplicates:
-        report_quotes, duplicates_omitted = admin_deduplicate_quotations(quotes)
-        st.caption(f'{len(duplicates_omitted):,} cotización(es) anterior(es) excluida(s) '
-                   'del conteo. Se conserva la versión más reciente por huésped '
-                   'en cada intervalo de 5 días.')
-    else:
-        report_quotes, duplicates_omitted = quotes, []
+        return []
+    if duplicates_omitted:
+        st.caption(f'{len(duplicates_omitted):,} versión(es) anterior(es) agrupada(s) en este reporte.')
 
     # Los filtros se derivan de COTIZACIONES, no de confirmaciones.
     period_quotes = admin_period_rows(report_quotes, 'created_at', 'aq', 'cotización')
@@ -5078,17 +5155,24 @@ def admin_show_quotation_dashboard():
     st.divider()
     kpis = st.columns(4)
     kpis[0].metric('Cotizaciones registradas', f'{len(filtered):,}')
-    kpis[1].metric('Confirmadas', f'{confirmed:,}')
+    kpis[1].metric('Ventas vinculadas', f'{confirmed:,}')
     kpis[2].metric('Sin confirmar', f'{not_confirmed:,}')
     kpis[3].metric('Tasa de conversión', f'{confirmed / valid * 100:.1f}%' if valid else 'N/D')
     st.caption('Conversión = cotizaciones vinculadas a una confirmación real / cotizaciones '
                'elegibles creadas en el periodo. Se excluyen las marcadas TEST o canceladas '
                'del denominador, pero permanecen disponibles en el detalle. '
                'La confirmación puede haberse realizado en otro mes.')
+    linked_counts = admin_quote_sales_counts(filtered)
+    linked_metrics = st.columns(3)
+    linked_metrics[0].metric('Confirmaciones generadas', f"{linked_counts['confirmations']:,}")
+    linked_metrics[1].metric('Habitaciones vendidas', f"{linked_counts['rooms']:,}")
+    linked_metrics[2].metric('Noches habitación vendidas', f"{linked_counts['room_nights']:,}")
+    st.caption('Una venta vinculada puede incluir más de una confirmación o habitación; '
+               'las ventas manuales no participan en esta conversión.')
 
     if not filtered:
         st.info('No hay cotizaciones con los filtros seleccionados.')
-        return
+        return []
 
     # No sumar propuestas de monedas mezcladas ni opciones alternativas.
     if qcurrency in ('USD', 'MXN'):
@@ -5106,7 +5190,6 @@ def admin_show_quotation_dashboard():
     details = admin_quote_details(filtered)
 
     st.markdown('### Cotizaciones por mes de creación')
-    st.bar_chart(pd.DataFrame(monthly).set_index('Mes')[['Cotizaciones', 'Confirmadas', 'Sin confirmar']])
     st.dataframe(pd.DataFrame(monthly), use_container_width=True, hide_index=True)
     admin_download_csv('Descargar reporte mensual de cotizaciones', monthly,
                        'casa_dorada_cotizaciones_mensual.csv', 'aq_month_csv')
@@ -5121,7 +5204,7 @@ def admin_show_quotation_dashboard():
     admin_download_csv('Descargar detalle de cotizaciones', details,
                        'casa_dorada_cotizaciones_detalle.csv', 'aq_details_csv')
 
-    if remove_duplicates and duplicates_omitted:
+    if duplicates_omitted:
         with st.expander(f'Ver cotizaciones duplicadas omitidas ({len(duplicates_omitted)})'):
             st.caption('Información para auditoría: estas versiones siguen guardadas '
                        'en Supabase y no participan en los indicadores ni los CSV principales.')
@@ -5135,24 +5218,35 @@ def admin_show_quotation_dashboard():
     if any(q['currency'] == 'SIN DEFINIR' for q in filtered):
         st.caption('Las cotizaciones históricas sin moneda guardada se identifican como '
                    'SIN DEFINIR. No se atribuyen automáticamente a USD ni MXN.')
+    return filtered
 
 
-def admin_show_revenue_dashboard():
-    try:
-        confirmations = admin_get_supabase_rows('confirmations')
-        quote_owners = {q['quotation_number']: q['created_by']
-                        for q in admin_get_supabase_rows('quotations')
-                        if q.get('quotation_number') and q.get('created_by')}
-    except Exception as exc:
-        st.error('No fue posible consultar las confirmaciones y sus cotizaciones en Supabase.')
-        st.code(str(exc))
-        return
-
-    if not confirmations:
-        st.info('Todavía no se encuentran confirmaciones guardadas en Supabase.')
-        return
-
+def admin_show_revenue_dashboard(bookings, removed_count, selected_quotes):
     st.subheader('Ventas confirmadas')
+    # Exact comparison with the other tab's period, status, seller and quote filters.
+    selected_groups = {q['quotation_number'] for q in selected_quotes if q['confirmed']}
+    cohort_bookings = [b for b in bookings if b['quotation_group'] in selected_groups]
+    cohort_allocations = admin_allocate(cohort_bookings, 'Mes de cotización')
+    cohort_sales = admin_sales_counts(cohort_allocations)
+    cohort_quotes = admin_quote_sales_counts(selected_quotes)
+    st.markdown('#### Conciliación con cotizaciones filtradas')
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric('Cotizaciones', f"{cohort_quotes['quotes']:,}")
+    c2.metric('Ventas vinculadas', f"{cohort_sales['Ventas de cotizaciones']:,}")
+    c3.metric('Confirmaciones', f"{len({b['confirmation_number'] for b in cohort_bookings}):,}")
+    c4.metric('Habitaciones', f"{sum(len(b['rooms']) for b in cohort_bookings):,}")
+    st.caption('Mismo periodo y filtros que Cotizaciones y conversión, todas las monedas. '
+               'Solo operaciones vinculadas a esas cotizaciones, aunque se confirmen después. '
+               'El reporte de revenue inferior puede usar un periodo de venta distinto.')
+    compare_quotes = st.checkbox('Limitar el reporte de revenue a estas cotizaciones',
+                                 value=False, key='revenue_quote_cohort')
+    if not bookings:
+        st.info('Todavía no se encuentran confirmaciones vigentes guardadas en Supabase.')
+        return
+    base_bookings = cohort_bookings if compare_quotes else bookings
+    if not base_bookings:
+        st.info('Las cotizaciones filtradas aún no tienen ventas vinculadas.')
+        return
     with st.expander('Filtros del reporte', expanded=False):
         legacy_choice = st.selectbox(
             'Moneda de confirmaciones antiguas sin moneda guardada',
@@ -5160,7 +5254,8 @@ def admin_show_revenue_dashboard():
             help='Las confirmaciones anteriores a este módulo no guardaban su moneda. '
                  'Selecciona USD o MXN únicamente si puedes corroborarlo.',
         )
-        bookings, removed_count = admin_normalize_confirmations(confirmations, legacy_choice, quote_owners)
+        bookings = [dict(b, currency=legacy_choice if b['currency'] == 'SIN DEFINIR' else b['currency'])
+                    for b in base_bookings]
         if not bookings:
             st.info('No hay confirmaciones vigentes para analizar.')
             return
@@ -5175,18 +5270,26 @@ def admin_show_revenue_dashboard():
 
         filter1, filter2, filter3 = st.columns(3)
         with filter1:
-            period_mode = st.selectbox(
-                'Agrupar por', ['Mes de confirmación', 'Mes de llegada', 'Mes de estancia'],
-                format_func=lambda mode: 'Fecha de venta (confirmación)' if mode == 'Mes de confirmación' else mode,
-                help='Mes de estancia prorratea el importe de alojamiento entre las noches de cada mes. '
-                     'Los servicios se asignan al mes de llegada.',
-            )
+            if compare_quotes:
+                period_mode = 'Mes de cotización'
+                st.caption('Fechas y filtros heredados de Cotizaciones y conversión.')
+            else:
+                period_mode = st.selectbox(
+                    'Agrupar por', ['Mes de confirmación', 'Mes de llegada', 'Mes de estancia'],
+                    format_func=lambda mode: 'Fecha de venta (confirmación)' if mode == 'Mes de confirmación' else mode,
+                    help='Mes de estancia prorratea el importe de alojamiento entre las noches de cada mes. '
+                         'Los servicios se asignan al mes de llegada.',
+                )
         with filter2:
             currencies = sorted({b['currency'] for b in bookings})
             currency = st.selectbox('Moneda del reporte (sin conversión)', currencies,
                 index=currencies.index('USD') if 'USD' in currencies else 0)
         with filter3:
-            source = st.selectbox('Origen', ['Todos', 'Cotización', 'Manual'])
+            if compare_quotes:
+                source = 'Cotización'
+                st.caption('Origen: Cotización')
+            else:
+                source = st.selectbox('Origen', ['Todos', 'Cotización', 'Manual', 'Cotización sin registro'])
 
         currency_bookings = [b for b in bookings if b['currency'] == currency and
                              (source == 'Todos' or b['source'] == source)]
@@ -5196,8 +5299,9 @@ def admin_show_revenue_dashboard():
             return
 
         date_label = {'Mes de confirmación': 'venta', 'Mes de llegada': 'llegada',
-                      'Mes de estancia': 'estancia'}[period_mode]
-        period_rows = admin_period_rows(all_allocations, 'report_date', 'revenue', date_label)
+                      'Mes de estancia': 'estancia', 'Mes de cotización': 'cotización'}[period_mode]
+        period_rows = (all_allocations if compare_quotes else
+                       admin_period_rows(all_allocations, 'report_date', 'revenue', date_label))
         agents = sorted({b['created_by'] for b in currency_bookings})
         agent = st.selectbox('Agente', ['Todos'] + agents)
 
@@ -5217,7 +5321,10 @@ def admin_show_revenue_dashboard():
     room_nights = sum(a['room_nights'] for a in allocations)
     unique_confs = {a['confirmation_number'] for a in allocations}
     unique_rooms = {a['room_key'] for a in allocations}
-    if st.session_state.get('revenue_mode') == 'Rango de fechas':
+    sales = admin_sales_counts(allocations)
+    if compare_quotes:
+        period_label = 'Cotizaciones filtradas (ver conciliación superior)'
+    elif st.session_state.get('revenue_mode') == 'Rango de fechas':
         period_label = (f"{st.session_state['revenue_from']:%d/%m/%Y} – "
                         f"{st.session_state['revenue_to']:%d/%m/%Y}")
     else:
@@ -5231,14 +5338,22 @@ def admin_show_revenue_dashboard():
                f'Agente: {agent} · Origen: {source} · Categoría: {room_type}')
     st.markdown('#### Resumen del periodo')
     primary = st.columns(3)
-    primary[0].metric('Reservas vendidas', f'{len(unique_confs):,}')
+    primary[0].metric('Ventas (operaciones únicas)', f"{sales['Ventas']:,}")
     primary[1].metric('Ingreso neto de hospedaje', money(revenue_net, currency))
     primary[2].metric('ADR neto', money(revenue_net / room_nights if room_nights else 0, currency))
+    sources = st.columns(3)
+    sources[0].metric('Ventas de cotizaciones', f"{sales['Ventas de cotizaciones']:,}")
+    sources[1].metric('Ventas manuales', f"{sales['Ventas manuales']:,}")
+    sources[2].metric('Sin cotización localizada', f"{sales['Ventas sin cotización localizada']:,}")
+    units = st.columns(3)
+    units[0].metric('Confirmaciones', f'{len(unique_confs):,}')
+    units[1].metric('Habitaciones vendidas', f'{len(unique_rooms):,}')
+    units[2].metric('Noches habitación', f'{room_nights:,}')
+    st.caption('Cada cotización (o grupo de versiones) cuenta una sola vez, aunque tenga varias '
+               'confirmaciones. Las ventas manuales o sin cotización localizada cuentan por '
+               'confirmación. Los ingresos siempre incluyen todas las habitaciones seleccionadas.')
     with st.expander('Desglose de habitaciones, servicios y promedios'):
-        rooms = st.columns(3)
-        rooms[0].metric('Habitaciones', f'{len(unique_rooms):,}')
-        rooms[1].metric('Noches habitación', f'{room_nights:,}')
-        rooms[2].metric('Noches promedio por habitación', f'{room_nights / len(unique_rooms):.1f}')
+        st.metric('Noches promedio por habitación', f'{room_nights / len(unique_rooms):.1f}')
         amounts = st.columns(3)
         amounts[0].metric('Hospedaje con impuestos', money(revenue_gross, currency))
         amounts[1].metric('Servicios registrados', money(ancillary, currency))
@@ -5262,6 +5377,8 @@ def admin_show_revenue_dashboard():
 
     with tab_months:
         st.subheader('Evolución mensual')
+        st.caption('Una operación puede aparecer en varios meses si tiene confirmaciones o noches '
+                   'en meses distintos. No sumes los conteos mensuales para obtener operaciones únicas.')
         st.bar_chart(pd.DataFrame(monthly_rows).set_index('Mes')[
             ['Revenue habitaciones neto', 'Revenue habitaciones con impuestos']
         ])
@@ -5270,24 +5387,27 @@ def admin_show_revenue_dashboard():
             'casa_dorada_revenue_mensual.csv', 'admin_monthly_csv')
     with tab_rooms:
         st.subheader('Producción por categoría')
+        st.caption('Una venta con varias categorías puede aparecer en varias filas. '
+                   'El total de operaciones únicas se muestra en el resumen.')
         st.dataframe(pd.DataFrame(category_rows), hide_index=True, use_container_width=True)
         admin_download_csv('Descargar reporte por categoría CSV', category_rows,
             'casa_dorada_categorias.csv', 'admin_rooms_csv')
     with tab_agents:
         st.subheader('¿Quién vende más?')
-        choices = ['Reservas vendidas', 'Ingreso neto de hospedaje']
+        choices = ['Ventas (operaciones únicas)', 'Habitaciones vendidas', 'Ingreso neto de hospedaje']
         if currency in ('SIN DEFINIR', 'MIXTA'):
-            choices = choices[:1]
+            choices = choices[:2]
         measure = st.radio('Comparar por', choices, horizontal=True, key='sales_rank_measure')
-        field = 'Confirmaciones' if measure == 'Reservas vendidas' else 'Revenue neto'
+        field = {'Ventas (operaciones únicas)': 'Ventas', 'Habitaciones vendidas': 'Habitaciones',
+                 'Ingreso neto de hospedaje': 'Revenue neto'}[measure]
         ranked = sorted(agent_rows, key=lambda row: (-row[field], row['Agente'].casefold()))
         chart_rows = [{'Vendedor': row['Agente'], 'Valor': row[field],
-                       'Etiqueta': (f"{row[field]:,}" if field == 'Confirmaciones'
+                       'Etiqueta': (f"{row[field]:,}" if field in ('Ventas', 'Habitaciones')
                                     else money(row[field], currency))}
                       for row in ranked]
-        st.caption('Cada confirmación cuenta una vez por vendedor, aunque incluya varias habitaciones.'
-                   if field == 'Confirmaciones' else
-                   f'Hospedaje antes de impuestos, expresado en {currency}.')
+        st.caption('Cada operación cuenta una vez por vendedor, según su origen.'
+                   if field == 'Ventas' else ('Se contabiliza cada habitación confirmada.' if field == 'Habitaciones'
+                   else f'Hospedaje antes de impuestos, expresado en {currency}.'))
         st.vega_lite_chart(spec={
             'data': {'values': chart_rows},
             'height': {'step': 34},
@@ -5296,9 +5416,9 @@ def admin_show_revenue_dashboard():
                       'sort': [row['Vendedor'] for row in chart_rows],
                       'axis': {'labelLimit': 230}},
                 'x': {'field': 'Valor', 'type': 'quantitative',
-                      'title': measure if field == 'Confirmaciones' else f'{measure} ({currency})',
+                      'title': measure if field in ('Ventas', 'Habitaciones') else f'{measure} ({currency})',
                       'scale': {'zero': True},
-                      'axis': {'tickMinStep': 1} if field == 'Confirmaciones' else {}},
+                      'axis': {'tickMinStep': 1} if field in ('Ventas', 'Habitaciones') else {}},
                 'tooltip': [{'field': 'Vendedor'}, {'field': 'Etiqueta', 'title': measure}],
             },
             'layer': [
@@ -5365,13 +5485,29 @@ def admin_show_dashboard():
         admin_get_supabase_rows.clear()
         st.rerun()
 
-    st.caption('El reporte de cotizaciones incluye las propuestas no confirmadas. '
-               'El reporte de revenue incluye únicamente reservaciones confirmadas.')
+    remove_duplicates = st.checkbox(
+        'Agrupar versiones duplicadas (mismo huésped en 5 días)',
+        value=True, key='aq_dedup_five_days',
+        help='Conserva la versión más reciente si las fechas de estancia conocidas coinciden. '
+             'No fusiona dos cotizaciones con ventas distintas ni una elegible con una cancelada '
+             'o de prueba. Se conserva el vendedor de la cotización que convirtió. '
+             'No cambia ningún registro de Supabase.',
+    )
+    try:
+        quotes_raw = admin_get_supabase_rows('quotations')
+        confirmations_raw = admin_get_supabase_rows('confirmations')
+        report_quotes, bookings, omitted, removed_count = admin_commercial_data(
+            quotes_raw, confirmations_raw, remove_duplicates)
+    except Exception as exc:
+        st.error('No fue posible preparar los reportes comerciales desde Supabase.')
+        st.code(str(exc))
+        return
+
     quotes_tab, revenue_tab = st.tabs(['Cotizaciones y conversión', 'Revenue confirmado'])
     with quotes_tab:
-        admin_show_quotation_dashboard()
+        selected_quotes = admin_show_quotation_dashboard(report_quotes, omitted)
     with revenue_tab:
-        admin_show_revenue_dashboard()
+        admin_show_revenue_dashboard(bookings, removed_count, selected_quotes)
 
 # ============================================================
 # SESSION STATE
