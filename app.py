@@ -3733,6 +3733,297 @@ def send_gmail_message(
 
 
 # ============================================================
+# UPGRADES & ALL INCLUSIVE
+# ============================================================
+
+AI_DEFAULT_RATE = 149.00
+AI_DEFAULT_BENEFITS = [
+    "Full national bar service in all resort bars.",
+    "In-room minibar includes 8 soft drinks, 4 bottles of water, 6 domestic beers and 2 daily coffee kits.",
+    "National bar hours are from 7:00 am to 11:00 pm.",
+    "30% Discount on Room Service.",
+    "Free access to our gym and wet areas at Saltwater Spa.",
+    "20% Discount at Saltwater Spa (No salon services).",
+]
+
+
+def upsell_insert(table, payload):
+    config = get_supabase_config()
+    if not config:
+        raise RuntimeError("Supabase is not configured.")
+    response = requests.post(
+        f"{config['url']}/rest/v1/{table}",
+        headers=get_supabase_headers("return=representation"),
+        json=payload,
+        timeout=25,
+    )
+    if response.status_code not in (200, 201):
+        raise RuntimeError(f"Supabase {response.status_code}: {response.text}")
+    rows = response.json()
+    return rows[0] if rows else payload
+
+
+def upsell_email_content(kind, data):
+    if kind == "upgrade":
+        subject = f"Room Upgrade Confirmation | {data['confirmation_number']}"
+        details = f"""
+        <p><b>Confirmation Number:</b> {html_escape(data['confirmation_number'])}</p>
+        <p><b>Guest:</b> {html_escape(data['guest_name'])}</p>
+        <p><b>Stay:</b> {data['arrival']} to {data['departure']} ({data['nights']} nights)</p>
+        <p><b>Original Room:</b> {html_escape(data['original_room_type'])}</p>
+        <p><b>Upgraded Room:</b> {html_escape(data['upgraded_room_type'])}</p>
+        <p><b>Upgrade charge per night before tax:</b> ${data['charge_per_night']:,.2f} USD</p>
+        <p><b>Upgrade total before tax:</b> ${data['subtotal']:,.2f} USD</p>
+        <p><b>Tax (30%):</b> ${data['tax_amount']:,.2f} USD</p>
+        <p><b>Total upgrade charge:</b> <b>${data['grand_total']:,.2f} USD</b></p>
+        """
+        plain = (f"Confirmation Number: {data['confirmation_number']}\nGuest: {data['guest_name']}\n"
+                 f"Stay: {data['arrival']} to {data['departure']} ({data['nights']} nights)\n"
+                 f"Original Room: {data['original_room_type']}\nUpgraded Room: {data['upgraded_room_type']}\n"
+                 f"Upgrade charge per night before tax: ${data['charge_per_night']:,.2f} USD\n"
+                 f"Subtotal: ${data['subtotal']:,.2f} USD\nTax (30%): ${data['tax_amount']:,.2f} USD\n"
+                 f"Total upgrade charge: ${data['grand_total']:,.2f} USD")
+    else:
+        subject = f"All Inclusive Confirmation | {data['confirmation_number']}"
+        benefits = "".join(f"<li>{html_escape(item)}</li>" for item in data['benefits'])
+        details = f"""
+        <p><b>Confirmation Number:</b> {html_escape(data['confirmation_number'])}</p>
+        <p><b>Guest:</b> {html_escape(data['guest_name'])}</p>
+        <p><b>Stay:</b> {data['arrival']} to {data['departure']} ({data['nights']} nights)</p>
+        <p><b>Number of guests:</b> {data['people']}</p>
+        <p><b>Rate per person per night:</b> ${data['rate_per_person']:,.2f} USD</p>
+        <p><b>Package total before tax:</b> ${data['subtotal']:,.2f} USD</p>
+        <p><b>Tax (30%):</b> ${data['tax_amount']:,.2f} USD</p>
+        <p><b>Total All Inclusive:</b> <b>${data['grand_total']:,.2f} USD</b></p>
+        <h3>Package Benefits</h3><ul>{benefits}</ul>
+        """
+        plain = (f"Confirmation Number: {data['confirmation_number']}\nGuest: {data['guest_name']}\n"
+                 f"Stay: {data['arrival']} to {data['departure']} ({data['nights']} nights)\n"
+                 f"Guests: {data['people']}\nRate per person per night: ${data['rate_per_person']:,.2f} USD\n"
+                 f"Subtotal: ${data['subtotal']:,.2f} USD\nTax (30%): ${data['tax_amount']:,.2f} USD\n"
+                 f"Total All Inclusive: ${data['grand_total']:,.2f} USD\n\nBenefits:\n- " + "\n- ".join(data['benefits']))
+    html = f"<div style='font-family:Arial,sans-serif;color:#222'><p>Dear Guest,</p><p>We are pleased to confirm the following additional service at Casa Dorada Los Cabos.</p>{details}<p>Warm regards,<br>Reservations Department<br>Casa Dorada Los Cabos Resort & Spa</p></div>"
+    return subject, html, plain
+
+
+def render_upsell_form(kind):
+    is_upgrade = kind == "upgrade"
+    title = "Upgrade Confirmation" if is_upgrade else "All Inclusive Confirmation"
+    st.title(title)
+    st.caption("All amounts are in USD. Tax is calculated at 30%.")
+    email = get_logged_in_email()
+    if not email:
+        st.warning("Please sign in with your @casadorada.com account.")
+        return
+    with st.form(f"{kind}_confirmation_form"):
+        c1, c2 = st.columns(2)
+        with c1:
+            confirmation_number = st.text_input("Confirmation Number", key=f"{kind}_conf")
+            guest_name = st.text_input("Guest Name", key=f"{kind}_guest")
+            guest_email = st.text_input("Guest Email", key=f"{kind}_email")
+            arrival = st.date_input("Arrival", value=date.today(), key=f"{kind}_arrival")
+        with c2:
+            departure = st.date_input("Departure", value=date.today() + timedelta(days=1), key=f"{kind}_departure")
+            nights = (departure - arrival).days
+            st.metric("Nights", max(nights, 0))
+            people = None
+            if not is_upgrade:
+                people = st.number_input("Number of Guests", min_value=1, max_value=30, value=2, step=1)
+        if is_upgrade:
+            room_options = list(ROOM_TYPES.keys())
+            c3, c4 = st.columns(2)
+            with c3:
+                original_room = st.selectbox("Original Room Type", room_options, key="upgrade_original")
+            with c4:
+                upgraded_room = st.selectbox("Upgraded Room Type", room_options, key="upgrade_new", index=min(1, len(room_options)-1))
+            charge = st.number_input("Upgrade Charge Per Night (Before Tax)", min_value=0.0, value=0.0, step=10.0, format="%.2f")
+        else:
+            rate = st.number_input("Rate Per Person Per Night", min_value=0.0, value=AI_DEFAULT_RATE, step=1.0, format="%.2f")
+            st.markdown("**Package Benefits**")
+            benefits_text = st.text_area("Edit benefits (one per line)", value="\n".join(AI_DEFAULT_BENEFITS), height=170)
+        notes = st.text_area("Comments / Notes", key=f"{kind}_notes")
+        submitted = st.form_submit_button("Calculate and Continue", use_container_width=True)
+    if not submitted:
+        return
+    if not confirmation_number.strip() or not guest_name.strip() or not guest_email.strip():
+        st.error("Please complete the confirmation number, guest name, and guest email.")
+        return
+    if "@" not in guest_email or nights <= 0:
+        st.error("Please enter a valid guest email and a departure date after arrival.")
+        return
+    if is_upgrade and original_room == upgraded_room:
+        st.error("Select a different upgraded room type.")
+        return
+    if is_upgrade:
+        subtotal = float(charge) * nights
+        data = {
+            "confirmation_number": confirmation_number.strip(), "guest_name": guest_name.strip(),
+            "guest_email": guest_email.strip(), "arrival": str(arrival), "departure": str(departure),
+            "nights": nights, "original_room_type": original_room, "upgraded_room_type": upgraded_room,
+            "charge_per_night": float(charge), "subtotal": round(subtotal, 2),
+            "tax_amount": round(subtotal * TAX_RATE, 2), "grand_total": round(subtotal * (1 + TAX_RATE), 2),
+            "comments": notes.strip(), "created_by": email,
+        }
+        table = "upgrade_confirmations"
+    else:
+        benefit_list = [line.strip() for line in benefits_text.splitlines() if line.strip()]
+        subtotal = float(rate) * int(people) * nights
+        data = {
+            "confirmation_number": confirmation_number.strip(), "guest_name": guest_name.strip(),
+            "guest_email": guest_email.strip(), "arrival": str(arrival), "departure": str(departure),
+            "nights": nights, "people": int(people), "rate_per_person": float(rate),
+            "subtotal": round(subtotal, 2), "tax_amount": round(subtotal * TAX_RATE, 2),
+            "grand_total": round(subtotal * (1 + TAX_RATE), 2), "benefits": benefit_list,
+            "comments": notes.strip(), "created_by": email,
+        }
+        table = "all_inclusive_confirmations"
+    st.session_state[f"{kind}_pending_data"] = data
+    st.session_state[f"{kind}_pending_table"] = table
+    st.session_state[f"{kind}_pending_email"] = guest_email.strip()
+    st.rerun()
+
+
+def render_upsell_preview(kind):
+    data = st.session_state.get(f"{kind}_pending_data")
+    if not data:
+        return
+    table = st.session_state[f"{kind}_pending_table"]
+    st.subheader("Confirmation Summary")
+    st.write(f"**Guest:** {data['guest_name']}  |  **Confirmation:** {data['confirmation_number']}")
+    st.write(f"**Stay:** {data['arrival']} to {data['departure']}  |  **Nights:** {data['nights']}")
+    if kind == "upgrade":
+        st.write(f"**Room:** {data['original_room_type']} → {data['upgraded_room_type']}")
+        st.write(f"**Upgrade per night:** ${data['charge_per_night']:,.2f}")
+    else:
+        st.write(f"**Guests:** {data['people']}  |  **Rate per person/night:** ${data['rate_per_person']:,.2f}")
+        with st.expander("Package Benefits"):
+            for benefit in data['benefits']:
+                st.write(f"• {benefit}")
+    st.write(f"Subtotal: **${data['subtotal']:,.2f}**")
+    st.write(f"Tax (30%): **${data['tax_amount']:,.2f}**")
+    st.markdown(f"### Total: ${data['grand_total']:,.2f} USD")
+    subject, html, plain = upsell_email_content(kind, data)
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        if st.button("Save Gmail Draft", key=f"{kind}_draft", use_container_width=True):
+            try:
+                if not st.session_state.get(f"{kind}_saved_record"):
+                    st.session_state[f"{kind}_saved_record"] = upsell_insert(table, data)
+                    admin_get_supabase_rows.clear()
+                save_gmail_draft(data['guest_email'], subject, html, plain)
+                st.session_state[f"{kind}_pending_data"] = None
+                st.session_state[f"{kind}_saved_record"] = None
+                st.success("Confirmation saved and email draft created in Gmail.")
+            except Exception as exc:
+                st.error(f"The confirmation may already be saved. Correct the Gmail connection and try again. Details: {exc}")
+    with col2:
+        if st.button("Save and Send Email", key=f"{kind}_send", use_container_width=True):
+            try:
+                if not st.session_state.get(f"{kind}_saved_record"):
+                    st.session_state[f"{kind}_saved_record"] = upsell_insert(table, data)
+                    admin_get_supabase_rows.clear()
+                send_gmail_message(data['guest_email'], subject, html, plain)
+                st.session_state[f"{kind}_pending_data"] = None
+                st.session_state[f"{kind}_saved_record"] = None
+                st.success("Confirmation saved and email sent successfully.")
+            except Exception as exc:
+                st.error(f"The confirmation may already be saved. Correct the Gmail connection and try again. Details: {exc}")
+    with col3:
+        if st.button("Discard", key=f"{kind}_discard", use_container_width=True):
+            st.session_state[f"{kind}_pending_data"] = None
+            st.rerun()
+
+
+def render_sales_reports():
+    st.title("Sales Reports | Upgrades & All Inclusive")
+    try:
+        upgrades = admin_get_supabase_rows("upgrade_confirmations")
+        packages = admin_get_supabase_rows("all_inclusive_confirmations")
+    except Exception as exc:
+        st.error(f"Could not load sales reports: {exc}")
+        return
+    tabs = st.tabs(["Overall Dashboard", "Room Upgrades", "All Inclusive"])
+    for tab, rows, kind in [(tabs[1], upgrades, "upgrade"), (tabs[2], packages, "ai")]:
+        with tab:
+            st.subheader("Room Upgrade Sales" if kind == "upgrade" else "All Inclusive Sales")
+            _render_sales_table(rows, kind)
+    with tabs[0]:
+        upgrade_revenue = sum(admin_number(r.get("grand_total")) for r in upgrades)
+        ai_revenue = sum(admin_number(r.get("grand_total")) for r in packages)
+        ai_guests = sum(int(r.get("people") or 0) for r in packages)
+        ai_nights = sum(int(r.get("nights") or 0) for r in packages)
+        c1,c2,c3,c4 = st.columns(4)
+        c1.metric("Room Upgrades", len(upgrades))
+        c2.metric("Upgrade Revenue", f"${upgrade_revenue:,.2f}")
+        c3.metric("All Inclusive Packages", len(packages))
+        c4.metric("All Inclusive Revenue", f"${ai_revenue:,.2f}")
+        c5,c6 = st.columns(2)
+        c5.metric("AI Guests", ai_guests)
+        c6.metric("AI Guest-Nights", ai_nights)
+        combined = []
+        for row in upgrades:
+            combined.append({"Type":"Upgrade", "Confirmation":row.get("confirmation_number"), "Guest":row.get("guest_name"), "Arrival":row.get("arrival"), "Departure":row.get("departure"), "Nights":row.get("nights"), "Guests":"", "Total":row.get("grand_total"), "Agent":row.get("created_by")})
+        for row in packages:
+            combined.append({"Type":"All Inclusive", "Confirmation":row.get("confirmation_number"), "Guest":row.get("guest_name"), "Arrival":row.get("arrival"), "Departure":row.get("departure"), "Nights":row.get("nights"), "Guests":row.get("people"), "Total":row.get("grand_total"), "Agent":row.get("created_by")})
+        if combined:
+            df = pd.DataFrame(combined)
+            st.dataframe(df, use_container_width=True, hide_index=True)
+            st.download_button("Download Overall Report (Excel)", data=_sales_excel_bytes(df), file_name="Casa_Dorada_Upsell_Sales.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
+def _sales_excel_bytes(df):
+    from io import BytesIO
+    from openpyxl import Workbook
+    from openpyxl.utils.dataframe import dataframe_to_rows
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Sales"
+    for row in dataframe_to_rows(df, index=False, header=True):
+        ws.append(row)
+    output = BytesIO()
+    wb.save(output)
+    return output.getvalue()
+
+
+def _render_sales_table(rows, kind):
+    if not rows:
+        st.info("No sales records found yet.")
+        return
+    df = pd.DataFrame(rows)
+    date_col = pd.to_datetime(df.get("arrival"), errors="coerce").dt.date
+    agents = sorted(str(x) for x in df.get("created_by", pd.Series(dtype=str)).dropna().unique())
+    c1,c2,c3 = st.columns(3)
+    with c1:
+        start = st.date_input("Arrival from", value=min(date_col.dropna()) if date_col.notna().any() else date.today(), key=f"{kind}_from")
+    with c2:
+        end = st.date_input("Arrival to", value=max(date_col.dropna()) if date_col.notna().any() else date.today(), key=f"{kind}_to")
+    with c3:
+        agent = st.selectbox("Agent", ["All"] + agents, key=f"{kind}_agent")
+    room_fields = [field for field in (["original_room_type", "upgraded_room_type"] if kind == "upgrade" else []) if field in df.columns]
+    room_values = sorted({str(value) for field in room_fields for value in df[field].dropna().unique()})
+    room_filter = st.selectbox("Room Category", ["All"] + room_values, key=f"{kind}_room") if room_values else "All"
+    filtered = df.copy()
+    filtered["_arrival"] = pd.to_datetime(filtered["arrival"], errors="coerce").dt.date
+    filtered = filtered[(filtered["_arrival"] >= start) & (filtered["_arrival"] <= end)]
+    if agent != "All":
+        filtered = filtered[filtered["created_by"].astype(str) == agent]
+    if room_filter != "All":
+        room_mask = pd.Series(False, index=filtered.index)
+        for field in room_fields:
+            room_mask = room_mask | (filtered[field].astype(str) == room_filter)
+        filtered = filtered[room_mask]
+    search = st.text_input("Search confirmation number or guest", key=f"{kind}_search").strip().casefold()
+    if search:
+        mask = filtered["confirmation_number"].astype(str).str.casefold().str.contains(search, na=False) | filtered["guest_name"].astype(str).str.casefold().str.contains(search, na=False)
+        filtered = filtered[mask]
+    st.metric("Sales", len(filtered))
+    st.metric("Revenue", f"${sum(admin_number(v) for v in filtered.get('grand_total', [])):,.2f}")
+    display = filtered.drop(columns=["_arrival"], errors="ignore")
+    st.dataframe(display, use_container_width=True, hide_index=True)
+    st.download_button("Download Report (Excel)", data=_sales_excel_bytes(display), file_name=f"Casa_Dorada_{kind}_sales.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key=f"{kind}_download")
+
+
+# ============================================================
 # ADMIN - REPORTES DE REVENUE / RESERVACIONES CONFIRMADAS
 # Los datos se leen de las tablas existentes de Supabase.
 # ============================================================
@@ -5017,6 +5308,9 @@ with st.sidebar:
             "Modify Quotation",
             "Confirm Quotation", 
             "Manual Confirmation",
+            "Upgrade Confirmation",
+            "All Inclusive Confirmation",
+            "Sales Reports",
             "Admin"
         ]
     )
@@ -5076,6 +5370,25 @@ with st.sidebar:
             "segura y puede recuperarse después de "
             "actualizar la página."
         )
+
+        if st.button("Reset Gmail Connection", key="reset_gmail_connection", use_container_width=True):
+            config = get_supabase_config()
+            try:
+                if config:
+                    requests.delete(
+                        f"{config['url']}/rest/v1/google_tokens",
+                        headers=get_supabase_headers(),
+                        params={"email": f"eq.{logged_email}"},
+                        timeout=15,
+                    ).raise_for_status()
+                st.session_state.google_credentials = None
+                st.session_state.google_connected = False
+                st.session_state.google_email = None
+                st.session_state.gmail_auth_error = None
+                st.success("Gmail connection reset. Connect Gmail again to reauthorize.")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Could not reset Gmail connection: {exc}")
 
     else:
 
@@ -7741,6 +8054,21 @@ elif app_mode == "Manual Confirmation":
                 st.success(f"✅ Reservation Confirmed! Email sent successfully. Confirmation #{result}")
                 st.balloons()
             st.session_state.conf_auto_send_success = False
+
+# ============================================================
+# WORKFLOWS: UPGRADES, ALL INCLUSIVE & SALES REPORTS
+# ============================================================
+
+elif app_mode == "Upgrade Confirmation":
+    render_upsell_form("upgrade")
+    render_upsell_preview("upgrade")
+
+elif app_mode == "All Inclusive Confirmation":
+    render_upsell_form("ai")
+    render_upsell_preview("ai")
+
+elif app_mode == "Sales Reports":
+    render_sales_reports()
 
 # ============================================================
 # WORKFLOW: ADMIN
