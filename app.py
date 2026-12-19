@@ -3810,39 +3810,100 @@ def render_upsell_form(kind):
     is_upgrade = kind == "upgrade"
     title = "Upgrade Confirmation" if is_upgrade else "All Inclusive Confirmation"
     st.title(title)
-    st.caption("All amounts are in USD. Tax is calculated at 30%.")
+    st.caption("Create an additional service confirmation for an existing reservation.")
+
     email = get_logged_in_email()
     if not email:
         st.warning("Please sign in with your @casadorada.com account.")
         return
+
+    # Keep the same dark visual language and section-based layout used by
+    # Manual Confirmation. Arrival and departure are deliberately aligned
+    # side by side, in chronological order.
+    st.markdown("## Guest & Stay Information")
     with st.form(f"{kind}_confirmation_form"):
-        c1, c2 = st.columns(2)
-        with c1:
-            confirmation_number = st.text_input("Confirmation Number", key=f"{kind}_conf")
+        guest_col1, guest_col2 = st.columns(2)
+        with guest_col1:
+            confirmation_number = st.text_input(
+                "Confirmation Number", key=f"{kind}_conf"
+            )
             guest_name = st.text_input("Guest Name", key=f"{kind}_guest")
+        with guest_col2:
             guest_email = st.text_input("Guest Email", key=f"{kind}_email")
-            arrival = st.date_input("Arrival", value=date.today(), key=f"{kind}_arrival")
-        with c2:
-            departure = st.date_input("Departure", value=date.today() + timedelta(days=1), key=f"{kind}_departure")
-            nights = (departure - arrival).days
-            st.metric("Nights", max(nights, 0))
-            people = None
-            if not is_upgrade:
-                people = st.number_input("Number of Guests", min_value=1, max_value=30, value=2, step=1)
+
+        date_col1, date_col2 = st.columns(2)
+        with date_col1:
+            arrival = st.date_input(
+                "Arrival", value=date.today(), key=f"{kind}_arrival"
+            )
+        with date_col2:
+            departure = st.date_input(
+                "Departure", value=date.today() + timedelta(days=1),
+                key=f"{kind}_departure"
+            )
+
+        nights = (departure - arrival).days
+        st.metric("Nights", max(nights, 0))
+
+        st.divider()
         if is_upgrade:
+            st.markdown("## Upgrade Information")
+            room_col1, room_col2 = st.columns(2)
             room_options = list(ROOM_TYPES.keys())
-            c3, c4 = st.columns(2)
-            with c3:
-                original_room = st.selectbox("Original Room Type", room_options, key="upgrade_original")
-            with c4:
-                upgraded_room = st.selectbox("Upgraded Room Type", room_options, key="upgrade_new", index=min(1, len(room_options)-1))
-            charge = st.number_input("Upgrade Charge Per Night (Before Tax)", min_value=0.0, value=0.0, step=10.0, format="%.2f")
+            with room_col1:
+                original_room = st.selectbox(
+                    "Original Room Type", room_options, key="upgrade_original"
+                )
+            with room_col2:
+                upgraded_room = st.selectbox(
+                    "Upgraded Room Type", room_options,
+                    key="upgrade_new", index=min(1, len(room_options) - 1)
+                )
+            charge = st.number_input(
+                "Upgrade Charge Per Night (Before Tax)", min_value=0.0,
+                value=0.0, step=10.0, format="%.2f", key="upgrade_charge"
+            )
+            subtotal = float(charge) * max(nights, 0)
+            tax_amount = subtotal * TAX_RATE
+            grand_total = subtotal + tax_amount
+            amount_col1, amount_col2, amount_col3 = st.columns(3)
+            amount_col1.metric("Subtotal", f"${subtotal:,.2f} USD")
+            amount_col2.metric("Tax (30%)", f"${tax_amount:,.2f} USD")
+            amount_col3.metric("Upgrade Total", f"${grand_total:,.2f} USD")
         else:
-            rate = st.number_input("Rate Per Person Per Night", min_value=0.0, value=AI_DEFAULT_RATE, step=1.0, format="%.2f")
-            st.markdown("**Package Benefits**")
-            benefits_text = st.text_area("Edit benefits (one per line)", value="\n".join(AI_DEFAULT_BENEFITS), height=170)
+            st.markdown("## All Inclusive Package")
+            ai_col1, ai_col2 = st.columns(2)
+            with ai_col1:
+                people = st.number_input(
+                    "Number of Guests", min_value=1, max_value=30,
+                    value=2, step=1, key="ai_people"
+                )
+            with ai_col2:
+                rate = st.number_input(
+                    "Rate Per Person Per Night (USD)", min_value=0.0,
+                    value=float(AI_DEFAULT_RATE), step=1.0,
+                    format="%.2f", key="ai_rate"
+                )
+            subtotal = float(rate) * int(people) * max(nights, 0)
+            tax_amount = subtotal * TAX_RATE
+            grand_total = subtotal + tax_amount
+            amount_col1, amount_col2, amount_col3 = st.columns(3)
+            amount_col1.metric("Subtotal", f"${subtotal:,.2f} USD")
+            amount_col2.metric("Tax (30%)", f"${tax_amount:,.2f} USD")
+            amount_col3.metric("All Inclusive Total", f"${grand_total:,.2f} USD")
+            st.markdown("### Package Benefits")
+            benefits_text = st.text_area(
+                "Benefits (one per line)", value="\n".join(AI_DEFAULT_BENEFITS),
+                height=170, key="ai_benefits"
+            )
+
+        st.divider()
+        st.markdown("## Additional Information")
         notes = st.text_area("Comments / Notes", key=f"{kind}_notes")
-        submitted = st.form_submit_button("Calculate and Continue", use_container_width=True)
+        submitted = st.form_submit_button(
+            "Continue to Confirmation", use_container_width=True
+        )
+
     if not submitted:
         return
     if not confirmation_number.strip() or not guest_name.strip() or not guest_email.strip():
@@ -3851,32 +3912,34 @@ def render_upsell_form(kind):
     if "@" not in guest_email or nights <= 0:
         st.error("Please enter a valid guest email and a departure date after arrival.")
         return
-    if is_upgrade and original_room == upgraded_room:
-        st.error("Select a different upgraded room type.")
-        return
+
     if is_upgrade:
-        subtotal = float(charge) * nights
+        if original_room == upgraded_room:
+            st.error("Select a different upgraded room type.")
+            return
         data = {
-            "confirmation_number": confirmation_number.strip(), "guest_name": guest_name.strip(),
-            "guest_email": guest_email.strip(), "arrival": str(arrival), "departure": str(departure),
-            "nights": nights, "original_room_type": original_room, "upgraded_room_type": upgraded_room,
+            "confirmation_number": confirmation_number.strip(),
+            "guest_name": guest_name.strip(), "guest_email": guest_email.strip(),
+            "arrival": str(arrival), "departure": str(departure), "nights": nights,
+            "original_room_type": original_room, "upgraded_room_type": upgraded_room,
             "charge_per_night": float(charge), "subtotal": round(subtotal, 2),
-            "tax_amount": round(subtotal * TAX_RATE, 2), "grand_total": round(subtotal * (1 + TAX_RATE), 2),
+            "tax_amount": round(tax_amount, 2), "grand_total": round(grand_total, 2),
             "comments": notes.strip(), "created_by": email,
         }
         table = "upgrade_confirmations"
     else:
         benefit_list = [line.strip() for line in benefits_text.splitlines() if line.strip()]
-        subtotal = float(rate) * int(people) * nights
         data = {
-            "confirmation_number": confirmation_number.strip(), "guest_name": guest_name.strip(),
-            "guest_email": guest_email.strip(), "arrival": str(arrival), "departure": str(departure),
-            "nights": nights, "people": int(people), "rate_per_person": float(rate),
-            "subtotal": round(subtotal, 2), "tax_amount": round(subtotal * TAX_RATE, 2),
-            "grand_total": round(subtotal * (1 + TAX_RATE), 2), "benefits": benefit_list,
+            "confirmation_number": confirmation_number.strip(),
+            "guest_name": guest_name.strip(), "guest_email": guest_email.strip(),
+            "arrival": str(arrival), "departure": str(departure), "nights": nights,
+            "people": int(people), "rate_per_person": float(rate),
+            "subtotal": round(subtotal, 2), "tax_amount": round(tax_amount, 2),
+            "grand_total": round(grand_total, 2), "benefits": benefit_list,
             "comments": notes.strip(), "created_by": email,
         }
         table = "all_inclusive_confirmations"
+
     st.session_state[f"{kind}_pending_data"] = data
     st.session_state[f"{kind}_pending_table"] = table
     st.session_state[f"{kind}_pending_email"] = guest_email.strip()
