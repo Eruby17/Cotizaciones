@@ -877,13 +877,8 @@ def prepare_options_for_database(
 
         services_total = sum(
 
-            ADDITIONAL_SERVICES[
-                service
-            ]
-
-            for service in option[
-                "selected_services"
-            ]
+            get_service_price(service, option.get("currency", "USD"))
+            for service in option["selected_services"]
 
         )
 
@@ -1114,7 +1109,7 @@ def save_quotation_to_supabase(
             return None
 
         quotation = data[0]
-
+        admin_get_supabase_rows.clear()
         return quotation
 
     except Exception as e:
@@ -1196,6 +1191,7 @@ def update_quotation_in_supabase(
 
             return None
 
+        admin_get_supabase_rows.clear()
         if response.status_code == 204:
             return {
                 "quotation_number": quotation_number
@@ -1289,7 +1285,10 @@ def update_quotation_status(quotation_number, status="CONFIRMED"):
             timeout=15
         )
 
-        return response.status_code in [200, 204]
+        if response.status_code in [200, 204]:
+            admin_get_supabase_rows.clear()
+            return True
+        return False
 
     except Exception:
 
@@ -1373,6 +1372,7 @@ def save_confirmation_to_supabase(
         if not data:
             return None
 
+        admin_get_supabase_rows.clear()
         return data[0]
 
     except Exception as e:
@@ -1665,6 +1665,8 @@ def credentials_to_dict(
 
         "token":
             credentials.token,
+
+        "expiry": credentials.expiry.isoformat() if credentials.expiry else None,
 
         "refresh_token":
             credentials.refresh_token,
@@ -2219,13 +2221,14 @@ def get_credentials():
         )
     )
 
-    if data:
+    if data and st.session_state.get("google_email") == logged_email:
 
         credentials = Credentials(
 
             token=data.get(
                 "token"
             ),
+            expiry=datetime.fromisoformat(data["expiry"]) if data.get("expiry") else None,
 
             refresh_token=data.get(
                 "refresh_token"
@@ -2248,13 +2251,10 @@ def get_credentials():
             ),
         )
 
-        if credentials.valid:
+        if credentials.valid and data.get("expiry"):
             return credentials
 
-        if (
-            credentials.expired
-            and credentials.refresh_token
-        ):
+        if credentials.refresh_token:
 
             try:
 
@@ -3871,12 +3871,24 @@ def render_upsell_form(kind):
     is_upgrade = kind == "upgrade"
     title = "Upgrade Confirmation" if is_upgrade else "All Inclusive Confirmation"
     st.title(title)
+    notice = st.session_state.pop(f"{kind}_notice", None)
+    if notice:
+        st.info(notice)
     st.caption("Create an additional service confirmation for an existing reservation.")
 
     email = get_logged_in_email()
     if not email:
         st.warning("Please sign in with your @casadorada.com account.")
+        if st.button("Sign in", key=f"{kind}_signin"):
+            st.login()
         return
+
+    pending = st.session_state.get(f"{kind}_pending_data")
+    if pending and pending.get("created_by") == email:
+        return  # Finish or discard the existing confirmation first.
+    if pending:
+        st.session_state[f"{kind}_pending_data"] = None
+        st.session_state[f"{kind}_saved_record"] = None
 
     # Dates are intentionally outside a Streamlit form so the stay length
     # recalculates immediately whenever either date changes.
@@ -3902,7 +3914,7 @@ def render_upsell_form(kind):
         st.session_state[departure_key] = arrival + timedelta(days=1)
     with date_col2:
         departure = st.date_input(
-            "Departure", value=date.today() + timedelta(days=1),
+            "Departure", value=arrival + timedelta(days=1),
             key=departure_key, min_value=arrival + timedelta(days=1)
         )
 
@@ -4010,6 +4022,7 @@ def render_upsell_form(kind):
         }
         table = "all_inclusive_confirmations"
 
+    st.session_state[f"{kind}_saved_record"] = None
     st.session_state[f"{kind}_pending_data"] = data
     st.session_state[f"{kind}_pending_table"] = table
     st.session_state[f"{kind}_pending_email"] = guest_email.strip()
@@ -4018,9 +4031,19 @@ def render_upsell_form(kind):
 
 def render_upsell_preview(kind):
     data = st.session_state.get(f"{kind}_pending_data")
-    if not data:
+    if not data or data.get("created_by") != get_logged_in_email():
         return
     table = st.session_state[f"{kind}_pending_table"]
+    if not get_gmail_service():
+        st.info("Connect Gmail before saving or sending this confirmation.")
+        st.markdown(f'<a href="{get_google_login_url()}">Connect Gmail</a>', unsafe_allow_html=True)
+        if st.button("Discard", key=f"{kind}_discard_unconnected"):
+            if st.session_state.get(f"{kind}_saved_record"):
+                st.session_state[f"{kind}_notice"] = "The saved sale remains in Supabase; only the pending email was discarded."
+            st.session_state[f"{kind}_pending_data"] = None
+            st.session_state[f"{kind}_saved_record"] = None
+            st.rerun()
+        return
     st.subheader("Confirmation Summary")
     st.write(f"**Guest:** {data['guest_name']}  |  **Confirmation:** {data['confirmation_number']}")
     st.write(f"**Stay:** {data['arrival']} to {data['departure']}  |  **Nights:** {data['nights']}")
@@ -4067,59 +4090,185 @@ def render_upsell_preview(kind):
                 st.error(f"The confirmation may already be saved. Correct the Gmail connection and try again. Details: {exc}")
     with col3:
         if st.button("Discard", key=f"{kind}_discard", use_container_width=True):
+            if st.session_state.get(f"{kind}_saved_record"):
+                st.session_state[f"{kind}_notice"] = "The saved sale remains in Supabase; only the pending email was discarded."
             st.session_state[f"{kind}_pending_data"] = None
+            st.session_state[f"{kind}_saved_record"] = None
             st.rerun()
+
+
+def sales_report_authorized():
+    """Protect all sales queries, display and exports before they are executed."""
+    email = get_logged_in_email()
+    if not email:
+        st.session_state.pop("sales_report_authorized_email", None)
+        st.warning("Sign in with your @casadorada.com account to access Sales Reports.")
+        if st.button("Sign in", key="sales_report_sign_in"):
+            st.login()
+        return False
+
+    if st.session_state.get("sales_report_login_email") != email:
+        st.session_state["sales_report_login_email"] = email
+        st.session_state.pop("sales_report_authorized_email", None)
+        st.session_state["sales_report_bad_attempts"] = 0
+
+    if st.session_state.get("sales_report_authorized_email") != email:
+        if st.session_state.get("sales_report_bad_attempts", 0) >= 5:
+            st.error("Too many incorrect attempts. Reopen the app in a new session.")
+            return False
+        with st.form("sales_report_login", clear_on_submit=True):
+            pin = st.text_input("Sales Reports password", type="password")
+            submitted = st.form_submit_button("Unlock Sales Reports", use_container_width=True)
+        if submitted:
+            try:
+                password = str(st.secrets.get("sales_report_password", "5103"))
+            except Exception:
+                password = "5103"
+            if hmac.compare_digest(pin.encode("utf-8"), password.encode("utf-8")):
+                st.session_state["sales_report_authorized_email"] = email
+                st.session_state["sales_report_bad_attempts"] = 0
+                st.rerun()
+            else:
+                st.session_state["sales_report_bad_attempts"] = st.session_state.get("sales_report_bad_attempts", 0) + 1
+                st.error("Incorrect password.")
+        return False
+
+    if st.button("Lock Sales Reports", key="sales_report_lock"):
+        st.session_state.pop("sales_report_authorized_email", None)
+        st.rerun()
+        return False
+    return True
+
+
+def _sales_counts(upgrades, packages):
+    return {
+        "upgrade_revenue": sum(admin_number(r.get("grand_total")) for r in upgrades),
+        "ai_revenue": sum(admin_number(r.get("grand_total")) for r in packages),
+        "ai_guests": sum(max(0, int(admin_number(r.get("people")))) for r in packages),
+        "ai_guest_nights": sum(
+            max(0, int(admin_number(r.get("people")))) * max(0, int(admin_number(r.get("nights"))))
+            for r in packages
+        ),
+    }
 
 
 def render_sales_reports():
     st.title("Sales Reports | Upgrades & All Inclusive")
-    try:
-        upgrades = admin_get_supabase_rows("upgrade_confirmations")
-        packages = admin_get_supabase_rows("all_inclusive_confirmations")
-    except Exception as exc:
-        st.error(f"Could not load sales reports: {exc}")
+    if not sales_report_authorized():
         return
+    if st.button("Refresh sales data", key="sales_report_refresh"):
+        admin_get_supabase_rows.clear()
+
+    # A failure in one table should not prevent reviewing the other.
+    results = {}
+    for kind, table in (("upgrade", "upgrade_confirmations"), ("ai", "all_inclusive_confirmations")):
+        try:
+            results[kind] = admin_get_supabase_rows(table)
+        except Exception as exc:
+            st.error(f"Could not load {table}: {exc}")
+            results[kind] = None
+
+    upgrades, packages = results["upgrade"], results["ai"]
     tabs = st.tabs(["Overall Dashboard", "Room Upgrades", "All Inclusive"])
+    with tabs[0]:
+        if upgrades is None or packages is None:
+            st.warning("Overall totals are unavailable until both sales tables can be loaded.")
+        else:
+            counts = _sales_counts(upgrades, packages)
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("Room Upgrades", len(upgrades))
+            c2.metric("Upgrade Revenue (USD)", f"${counts['upgrade_revenue']:,.2f}")
+            c3.metric("All Inclusive Packages", len(packages))
+            c4.metric("All Inclusive Revenue (USD)", f"${counts['ai_revenue']:,.2f}")
+            c5, c6 = st.columns(2)
+            c5.metric("AI Guests", counts["ai_guests"])
+            c6.metric("AI Guest-Nights", counts["ai_guest_nights"])
+            combined = []
+            for label, rows in (("Upgrade", upgrades), ("All Inclusive", packages)):
+                for row in rows:
+                    combined.append({
+                        "Type": label,
+                        "Confirmation": str(row.get("confirmation_number") or ""),
+                        "Guest": row.get("guest_name"),
+                        "Arrival": row.get("arrival"),
+                        "Departure": row.get("departure"),
+                        "Nights": row.get("nights"),
+                        "Guests": row.get("people") if label == "All Inclusive" else None,
+                        "Total (USD)": admin_number(row.get("grand_total")),
+                        "Agent": admin_seller_name(row.get("created_by")),
+                    })
+            if combined:
+                df = pd.DataFrame(combined)
+                st.dataframe(df, use_container_width=True, hide_index=True)
+                _sales_download(df, "Download Overall Report (Excel)",
+                                "Casa_Dorada_Upsell_Sales.xlsx", "sales_overall_download")
+            else:
+                st.info("No sales records found yet.")
+
     for tab, rows, kind in [(tabs[1], upgrades, "upgrade"), (tabs[2], packages, "ai")]:
         with tab:
             st.subheader("Room Upgrade Sales" if kind == "upgrade" else "All Inclusive Sales")
-            _render_sales_table(rows, kind)
-    with tabs[0]:
-        upgrade_revenue = sum(admin_number(r.get("grand_total")) for r in upgrades)
-        ai_revenue = sum(admin_number(r.get("grand_total")) for r in packages)
-        ai_guests = sum(int(r.get("people") or 0) for r in packages)
-        ai_nights = sum(int(r.get("nights") or 0) for r in packages)
-        c1,c2,c3,c4 = st.columns(4)
-        c1.metric("Room Upgrades", len(upgrades))
-        c2.metric("Upgrade Revenue", f"${upgrade_revenue:,.2f}")
-        c3.metric("All Inclusive Packages", len(packages))
-        c4.metric("All Inclusive Revenue", f"${ai_revenue:,.2f}")
-        c5,c6 = st.columns(2)
-        c5.metric("AI Guests", ai_guests)
-        c6.metric("AI Guest-Nights", ai_nights)
-        combined = []
-        for row in upgrades:
-            combined.append({"Type":"Upgrade", "Confirmation":row.get("confirmation_number"), "Guest":row.get("guest_name"), "Arrival":row.get("arrival"), "Departure":row.get("departure"), "Nights":row.get("nights"), "Guests":"", "Total":row.get("grand_total"), "Agent":row.get("created_by")})
-        for row in packages:
-            combined.append({"Type":"All Inclusive", "Confirmation":row.get("confirmation_number"), "Guest":row.get("guest_name"), "Arrival":row.get("arrival"), "Departure":row.get("departure"), "Nights":row.get("nights"), "Guests":row.get("people"), "Total":row.get("grand_total"), "Agent":row.get("created_by")})
-        if combined:
-            df = pd.DataFrame(combined)
-            st.dataframe(df, use_container_width=True, hide_index=True)
-            st.download_button("Download Overall Report (Excel)", data=_sales_excel_bytes(df), file_name="Casa_Dorada_Upsell_Sales.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            if rows is None:
+                st.warning("This report could not be loaded. Refresh after checking the table in Supabase.")
+            else:
+                _render_sales_table(rows, kind)
+
+
+def _sales_cell_value(value):
+    """Convert JSON fields and pandas missing values to safe spreadsheet cells."""
+    if isinstance(value, (list, tuple, dict)):
+        return json.dumps(value, ensure_ascii=False, default=str)
+    if value is None or pd.isna(value):
+        return None
+    if isinstance(value, datetime) and value.tzinfo is not None:
+        return value.isoformat()
+    if hasattr(value, "item"):
+        value = value.item()
+    return value
 
 
 def _sales_excel_bytes(df):
     from io import BytesIO
     from openpyxl import Workbook
-    from openpyxl.utils.dataframe import dataframe_to_rows
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+
     wb = Workbook()
     ws = wb.active
     ws.title = "Sales"
-    for row in dataframe_to_rows(df, index=False, header=True):
-        ws.append(row)
+    ws.append([str(value) for value in df.columns])
+    for row_index, row in enumerate(df.itertuples(index=False, name=None), start=2):
+        values = [_sales_cell_value(value) for value in row]
+        for col, value in enumerate(values, start=1):
+            if isinstance(value, str):
+                value = ILLEGAL_CHARACTERS_RE.sub("", value)
+            cell = ws.cell(row_index, col, value)
+            if isinstance(value, str):
+                cell.data_type = "s"  # Guest comments must never become formulas.
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = ws.dimensions
     output = BytesIO()
     wb.save(output)
     return output.getvalue()
+
+
+def _sales_download(df, label, filename, key):
+    try:
+        data = _sales_excel_bytes(df)
+    except ImportError:
+        st.warning("Excel export requires openpyxl. Install it in requirements.txt.")
+        csv_df = df.copy()
+        for column in csv_df.columns:
+            csv_df[column] = csv_df[column].map(
+                lambda v: "'" + v if isinstance(v, str) and (v.lstrip().startswith(("=", "+", "-", "@")) or v.startswith(("\t", "\r", "\n"))) else v
+            )
+        st.download_button("Download CSV", data=csv_df.to_csv(index=False).encode("utf-8-sig"),
+                           file_name=filename.replace(".xlsx", ".csv"), mime="text/csv", key=key + "_csv")
+        return
+    except Exception as exc:
+        st.warning(f"Excel export could not be prepared: {exc}")
+        return
+    st.download_button(label, data=data, file_name=filename,
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key=key)
 
 
 def _render_sales_table(rows, kind):
@@ -4127,37 +4276,63 @@ def _render_sales_table(rows, kind):
         st.info("No sales records found yet.")
         return
     df = pd.DataFrame(rows)
-    date_col = pd.to_datetime(df.get("arrival"), errors="coerce").dt.date
-    agents = sorted(str(x) for x in df.get("created_by", pd.Series(dtype=str)).dropna().unique())
-    c1,c2,c3 = st.columns(3)
-    with c1:
-        start = st.date_input("Arrival from", value=min(date_col.dropna()) if date_col.notna().any() else date.today(), key=f"{kind}_from")
-    with c2:
-        end = st.date_input("Arrival to", value=max(date_col.dropna()) if date_col.notna().any() else date.today(), key=f"{kind}_to")
+    for field in ("arrival", "created_by", "confirmation_number", "guest_name", "grand_total"):
+        if field not in df.columns:
+            df[field] = None
+    df["_arrival"] = df["arrival"].map(admin_date)
+    df["_agent"] = df["created_by"].map(admin_seller_name)
+    valid_dates = [v for v in df["_arrival"] if isinstance(v, date)]
+    agents = sorted(df["_agent"].unique())
+    c1, c2, c3 = st.columns(3)
+    start = end = None
+    if valid_dates:
+        with c1:
+            start = st.date_input("Arrival from", value=min(valid_dates), key=f"{kind}_from")
+        with c2:
+            end = st.date_input("Arrival to", value=max(valid_dates), key=f"{kind}_to")
+    else:
+        st.caption("No valid arrival dates are available; the date filter is disabled.")
     with c3:
         agent = st.selectbox("Agent", ["All"] + agents, key=f"{kind}_agent")
-    room_fields = [field for field in (["original_room_type", "upgraded_room_type"] if kind == "upgrade" else []) if field in df.columns]
+
+    room_fields = [field for field in ("original_room_type", "upgraded_room_type")
+                   if kind == "upgrade" and field in df.columns]
     room_values = sorted({str(value) for field in room_fields for value in df[field].dropna().unique()})
     room_filter = st.selectbox("Room Category", ["All"] + room_values, key=f"{kind}_room") if room_values else "All"
+
     filtered = df.copy()
-    filtered["_arrival"] = pd.to_datetime(filtered["arrival"], errors="coerce").dt.date
-    filtered = filtered[(filtered["_arrival"] >= start) & (filtered["_arrival"] <= end)]
+    if start is not None and end is not None:
+        if end < start:
+            st.warning("The end date must be on or after the start date.")
+            return
+        # Only filter valid dates; indicate records excluded because their date is missing.
+        if len(valid_dates) < len(df):
+            st.caption(f"{len(df) - len(valid_dates)} records without a valid arrival date are excluded from the date range.")
+        filtered = filtered[filtered["_arrival"].map(lambda v: isinstance(v, date) and start <= v <= end)]
     if agent != "All":
-        filtered = filtered[filtered["created_by"].astype(str) == agent]
+        filtered = filtered[filtered["_agent"] == agent]
     if room_filter != "All":
         room_mask = pd.Series(False, index=filtered.index)
         for field in room_fields:
-            room_mask = room_mask | (filtered[field].astype(str) == room_filter)
+            room_mask |= filtered[field].astype(str) == room_filter
         filtered = filtered[room_mask]
     search = st.text_input("Search confirmation number or guest", key=f"{kind}_search").strip().casefold()
     if search:
-        mask = filtered["confirmation_number"].astype(str).str.casefold().str.contains(search, na=False) | filtered["guest_name"].astype(str).str.casefold().str.contains(search, na=False)
+        mask = (filtered["confirmation_number"].astype(str).str.casefold().str.contains(search, regex=False, na=False)
+                | filtered["guest_name"].astype(str).str.casefold().str.contains(search, regex=False, na=False))
         filtered = filtered[mask]
-    st.metric("Sales", len(filtered))
-    st.metric("Revenue", f"${sum(admin_number(v) for v in filtered.get('grand_total', [])):,.2f}")
-    display = filtered.drop(columns=["_arrival"], errors="ignore")
+    c1, c2 = st.columns(2)
+    c1.metric("Sales", len(filtered))
+    c2.metric("Revenue (USD)", f"${sum(admin_number(v) for v in filtered['grand_total']):,.2f}")
+    display = filtered.drop(columns=["_arrival", "_agent"]).copy()
+    display["seller"] = filtered["_agent"]
+    # JSONB lists/dicts are converted for Streamlit/Arrow as well as Excel.
+    for column in display.columns:
+        display[column] = display[column].map(_sales_cell_value)
+    if display.empty:
+        st.info("No sales match these filters.")
     st.dataframe(display, use_container_width=True, hide_index=True)
-    st.download_button("Download Report (Excel)", data=_sales_excel_bytes(display), file_name=f"Casa_Dorada_{kind}_sales.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key=f"{kind}_download")
+    _sales_download(display, "Download Report (Excel)", f"Casa_Dorada_{kind}_sales.xlsx", f"{kind}_download")
 
 
 # ============================================================
@@ -5314,12 +5489,23 @@ logged_email = (
     get_logged_in_email()
 )
 
+if st.session_state.get("active_oidc_email") != logged_email:
+    for key in ("admin_authorized_email", "sales_report_authorized_email",
+                "confirm_search_results", "selected_quote", "modify_search_results", "modify_selected_quote"):
+        if key in SESSION_DEFAULTS:
+            st.session_state[key] = SESSION_DEFAULTS[key]
+        else:
+            st.session_state.pop(key, None)
+    st.session_state["active_oidc_email"] = logged_email
+
+if st.session_state.get("sales_report_authorized_email") != logged_email or not logged_email:
+    st.session_state.pop("sales_report_authorized_email", None)
+
 if logged_email:
 
-    st.session_state.google_email = (
-        logged_email
-    )
-
+    if st.session_state.get("google_email") not in (None, logged_email):
+        st.session_state.google_credentials = None
+        st.session_state.google_connected = False
     restored_credentials = (
         get_credentials()
     )
@@ -5700,26 +5886,21 @@ if app_mode == "Create Quotation":
 
         departure = st.date_input(
             "Departure",
-            value=date.today(),
+            value=date.today() + timedelta(days=1),
         )
 
     calculated_nights = (
         departure - arrival
     ).days
 
-    if calculated_nights < 1:
-
-        calculated_nights = 1
+    if not 1 <= calculated_nights <= 365:
+        st.warning("Departure must be after arrival, with a stay of 1 to 365 nights.")
+        st.stop()
 
     with guest_col5:
 
-        nights = st.number_input(
-            "Nights",
-            min_value=1,
-            max_value=365,
-            value=calculated_nights,
-            step=1,
-        )
+        nights = calculated_nights
+        st.number_input("Nights", value=nights, disabled=True)
 
     st.divider()
 
@@ -6015,7 +6196,7 @@ if app_mode == "Create Quotation":
 
                 selected = st.checkbox(
 
-                    f"{service} — {money(price, curr_code)}",
+                    f"{service} — {money(get_service_price(service, curr_code), curr_code)}",
 
                     key=service_key,
                 )
@@ -6028,10 +6209,7 @@ if app_mode == "Create Quotation":
 
         services_total = sum(
 
-            ADDITIONAL_SERVICES[
-                service
-            ]
-
+            get_service_price(service, curr_code)
             for service in selected_services
         )
 
@@ -6483,6 +6661,12 @@ if app_mode == "Create Quotation":
 
 elif app_mode == "Modify Quotation":
 
+    if not get_logged_in_email():
+        st.warning("Please sign in with your @casadorada.com account.")
+        if st.button("Sign in", key="login_modify_quotation"):
+            st.login()
+        st.stop()
+
     st.title(
         "Modify Quotation"
     )
@@ -6680,29 +6864,26 @@ elif app_mode == "Modify Quotation":
                 ),
             )
 
-        m_calculated_nights = max(
-            1,
-            (m_departure - m_arrival).days,
-        )
+        m_calculated_nights = (m_departure - m_arrival).days
+        if not 1 <= m_calculated_nights <= 365:
+            st.warning("Departure must be after arrival, with a stay of 1 to 365 nights.")
+            st.stop()
 
         with edit_col5:
 
-            m_nights = st.number_input(
-                "Nights",
-                min_value=1,
-                max_value=365,
-                value=m_calculated_nights,
-                step=1,
-                key=(
-                    "modify_nights_"
-                    f"{quotation_number}"
-                ),
-            )
+            m_nights = m_calculated_nights
+            st.number_input("Nights", value=m_nights, disabled=True,
+                            key=f"modify_nights_{quotation_number}_{m_nights}")
 
         original_options = modify_quote.get(
             "options",
             [],
         ) or []
+
+        known_currencies = {o.get("currency") for o in original_options if o.get("currency") in ("USD", "MXN")}
+        if known_currencies and known_currencies != {curr_code}:
+            st.warning("Select the original quotation currency in Global Settings before editing. Mixed-currency quotations must be reviewed separately.")
+            st.stop()
 
         original_count = max(
             1,
@@ -7385,6 +7566,12 @@ elif app_mode == "Modify Quotation":
 
 elif app_mode == "Confirm Quotation":
 
+    if not get_logged_in_email():
+        st.warning("Please sign in with your @casadorada.com account.")
+        if st.button("Sign in", key="login_confirm_quotation"):
+            st.login()
+        st.stop()
+
     st.title(
         "Confirm Quotation"
     )
@@ -7480,7 +7667,7 @@ elif app_mode == "Confirm Quotation":
         for i, opt in enumerate(options):
 
             if st.checkbox(
-                f"Option {i+1}: {opt['room_type']} - {money(opt['final_total'], curr_code)}", 
+                f"Option {i+1}: {opt['room_type']} - {money(opt['final_total'], opt.get('currency') or curr_code)}", 
                 key=f"chk_opt_{selected_quote['quotation_number']}_{i}"
             ):
                 selected_options.append(opt)
@@ -7495,6 +7682,10 @@ elif app_mode == "Confirm Quotation":
             # MULTIPLE ROOMS / SELECTED OPTIONS
             # ============================================================
 
+            known_currencies = {opt.get("currency") for opt in selected_options if opt.get("currency") in ("USD", "MXN")}
+            if known_currencies and known_currencies != {curr_code}:
+                st.warning("Select the quotation currency in Global Settings before confirming. Do not combine USD and MXN options.")
+                st.stop()
             confirmation_rooms = []
 
             for opt in selected_options:
@@ -7865,6 +8056,12 @@ elif app_mode == "Confirm Quotation":
 
 elif app_mode == "Manual Confirmation":
 
+    if not get_logged_in_email():
+        st.warning("Please sign in with your @casadorada.com account.")
+        if st.button("Sign in", key="login_manual_confirmation"):
+            st.login()
+        st.stop()
+
     st.title(
         "Manual Confirmation"
     )
@@ -7896,11 +8093,14 @@ elif app_mode == "Manual Confirmation":
 
     with mc_col4:
 
-        m_departure = st.date_input("Departure", value=date.today(), key="m_dep")
+        m_departure = st.date_input("Departure", value=date.today() + timedelta(days=1), key="m_dep")
 
     mc_col5, mc_col6, mc_col7 = st.columns(3)
 
-    m_calculated_nights = max(1, (m_departure - m_arrival).days)
+    m_calculated_nights = (m_departure - m_arrival).days
+    if m_calculated_nights <= 0:
+        st.warning("Departure must be after arrival.")
+        st.stop()
 
     with mc_col5:
 
@@ -7948,12 +8148,6 @@ elif app_mode == "Manual Confirmation":
         m_balance = float(m_stay_total) - m_deposit
         payment_status_trans = TRANSLATIONS[lang_code]["first_night_deposit"]
         
-    p_col1, p_col2, p_col3 = st.columns(3)
-
-    p_col1.metric("Total Amount", money(m_stay_total, curr_code))
-    p_col2.metric("Deposit", money(m_deposit, curr_code))
-    p_col3.metric("Balance Due", money(m_balance, curr_code))
-
     st.markdown(
         "### Included Benefits"
     )
@@ -8000,9 +8194,21 @@ elif app_mode == "Manual Confirmation":
 
         with m_srv_cols[index % 2]:
 
-            if st.checkbox(f"{service} — {money(price, curr_code)}", key=f"m_srv_{index}"):
+            if st.checkbox(f"{service} — {money(get_service_price(service, curr_code), curr_code)}", key=f"m_srv_{index}"):
 
                 m_selected_services.append(service)
+
+    m_services_total = sum(get_service_price(service, curr_code) for service in m_selected_services)
+    m_grand_total = float(m_stay_total) + m_services_total
+    if m_payment_status == "Fully Paid":
+        m_deposit = m_grand_total
+        m_balance = 0.0
+    else:
+        m_balance = max(m_grand_total - m_deposit, 0.0)
+    p_col1, p_col2, p_col3 = st.columns(3)
+    p_col1.metric("Total Amount", money(m_grand_total, curr_code))
+    p_col2.metric("Deposit", money(m_deposit, curr_code))
+    p_col3.metric("Balance Due", money(m_balance, curr_code))
     
     st.markdown(
         "### Payment & Comments"
