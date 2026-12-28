@@ -4227,14 +4227,14 @@ def _sales_cell_value(value):
     return value
 
 
-def _sales_excel_bytes(df):
+def _sales_excel_bytes(df, sheet_name="Sales", format_reservations=False):
     from io import BytesIO
     from openpyxl import Workbook
     from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 
     wb = Workbook()
     ws = wb.active
-    ws.title = "Sales"
+    ws.title = sheet_name
     ws.append([str(value) for value in df.columns])
     for row_index, row in enumerate(df.itertuples(index=False, name=None), start=2):
         values = [_sales_cell_value(value) for value in row]
@@ -4246,6 +4246,41 @@ def _sales_excel_bytes(df):
                 cell.data_type = "s"  # Guest comments must never become formulas.
     ws.freeze_panes = "A2"
     ws.auto_filter.ref = ws.dimensions
+    if format_reservations:
+        from openpyxl.styles import Alignment, Font, PatternFill
+        from openpyxl.utils import get_column_letter
+
+        money_columns = {
+            "Depósito indicado (reserva completa)", "Saldo indicado (reserva completa)",
+            "Revenue habitaciones neto", "Revenue habitaciones con impuestos",
+            "Servicios registrados", "Total registrado",
+        }
+        count_columns = {"Habitaciones", "Noches habitación"}
+        date_columns = {"Fecha confirmación", "Llegada", "Salida"}
+        for column, header in enumerate(df.columns, start=1):
+            header_cell = ws.cell(1, column)
+            header_cell.fill = PatternFill("solid", fgColor="173047")
+            header_cell.font = Font(color="FFFFFF", bold=True)
+            header_cell.alignment = Alignment(vertical="center", wrap_text=True)
+            width = len(str(header))
+            for row_index in range(2, ws.max_row + 1):
+                cell = ws.cell(row_index, column)
+                if header in date_columns and isinstance(cell.value, str) and cell.value:
+                    try:
+                        cell.value = date.fromisoformat(cell.value)
+                    except ValueError:
+                        pass
+                    else:
+                        cell.number_format = "dd/mm/yyyy"
+                elif header in money_columns and isinstance(cell.value, (int, float)):
+                    cell.number_format = "#,##0.00;[Red](#,##0.00)"
+                elif header in count_columns and isinstance(cell.value, (int, float)):
+                    cell.number_format = "0"
+                if row_index % 2 == 0:
+                    cell.fill = PatternFill("solid", fgColor="F0F4F8")
+                width = max(width, min(44, len(str(cell.value or ""))))
+            ws.column_dimensions[get_column_letter(column)].width = max(13, min(44, width + 3))
+        ws.row_dimensions[1].height = 32
     output = BytesIO()
     wb.save(output)
     return output.getvalue()
@@ -5434,9 +5469,27 @@ def admin_show_revenue_dashboard(bookings, removed_count, selected_quotes):
                    'En filtros de categorías corresponden a la reserva completa. '
                    'En el modo Mes de estancia, los montos mostrados se limitan '
                    'a las noches correspondientes al periodo seleccionado.')
-        st.dataframe(pd.DataFrame(detail_rows), hide_index=True, use_container_width=True)
-        admin_download_csv('Descargar detalle de reservaciones CSV', detail_rows,
-            'casa_dorada_confirmaciones.csv', 'admin_detail_csv')
+        reservations_df = pd.DataFrame(detail_rows)
+        st.dataframe(reservations_df, hide_index=True, use_container_width=True)
+        excel_col, csv_col = st.columns(2)
+        with excel_col:
+            try:
+                excel_data = _sales_excel_bytes(reservations_df, sheet_name="Reservaciones",
+                                                format_reservations=True)
+            except Exception as exc:
+                st.warning(f"No se pudo preparar el Excel de reservaciones: {exc}")
+            else:
+                st.download_button(
+                    "Descargar reservaciones (Excel)",
+                    data=excel_data,
+                    file_name=f"Casa_Dorada_Reservaciones_{currency.replace(' ', '_')}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    key="admin_detail_xlsx",
+                    use_container_width=True,
+                )
+        with csv_col:
+            admin_download_csv('Descargar detalle de reservaciones CSV', detail_rows,
+                'casa_dorada_confirmaciones.csv', 'admin_detail_csv')
 
 
 def admin_show_dashboard():
