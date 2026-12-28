@@ -4227,7 +4227,7 @@ def _sales_cell_value(value):
     return value
 
 
-def _sales_excel_bytes(df, sheet_name="Sales", format_reservations=False):
+def _sales_excel_bytes(df, sheet_name="Sales", format_report=False):
     from io import BytesIO
     from openpyxl import Workbook
     from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
@@ -4246,17 +4246,27 @@ def _sales_excel_bytes(df, sheet_name="Sales", format_reservations=False):
                 cell.data_type = "s"  # Guest comments must never become formulas.
     ws.freeze_panes = "A2"
     ws.auto_filter.ref = ws.dimensions
-    if format_reservations:
+    if format_report:
         from openpyxl.styles import Alignment, Font, PatternFill
         from openpyxl.utils import get_column_letter
 
         money_columns = {
             "Depósito indicado (reserva completa)", "Saldo indicado (reserva completa)",
             "Revenue habitaciones neto", "Revenue habitaciones con impuestos",
-            "Servicios registrados", "Total registrado",
+            "Servicios registrados", "Total registrado", "Revenue neto",
+            "Revenue con impuestos", "Revenue total registrado", "Impuestos alojamiento",
+            "ADR neto", "Alojamiento opción 1 con impuestos (no vendido)",
+            "Total (USD)", "grand_total",
         }
-        count_columns = {"Habitaciones", "Noches habitación"}
-        date_columns = {"Fecha confirmación", "Llegada", "Salida"}
+        count_columns = {"Habitaciones", "Noches habitación", "Ventas",
+            "Ventas de cotizaciones", "Ventas manuales", "Ventas sin cotización localizada",
+            "Confirmaciones", "Cotizaciones", "Confirmadas", "Confirmaciones generadas",
+            "Habitaciones vendidas", "Noches habitación vendidas", "Sin confirmar",
+            "Enviadas sin confirmar", "Cotizadas / borrador", "Pruebas", "Canceladas",
+            "Versiones agrupadas (5 días)", "Noches estancia", "Opciones ofrecidas",
+            "Venta vinculada", "Guests"}
+        date_columns = {"Fecha confirmación", "Fecha cotización", "Fecha omitida",
+                        "Fecha conservada", "Llegada", "Salida", "arrival", "departure"}
         for column, header in enumerate(df.columns, start=1):
             header_cell = ws.cell(1, column)
             header_cell.fill = PatternFill("solid", fgColor="173047")
@@ -4276,6 +4286,9 @@ def _sales_excel_bytes(df, sheet_name="Sales", format_reservations=False):
                     cell.number_format = "#,##0.00;[Red](#,##0.00)"
                 elif header in count_columns and isinstance(cell.value, (int, float)):
                     cell.number_format = "0"
+                elif header == "Conversión (%)" and isinstance(cell.value, (int, float)):
+                    # The reporting layer already expresses this value in percentage points.
+                    cell.number_format = '0.0"%"'
                 if row_index % 2 == 0:
                     cell.fill = PatternFill("solid", fgColor="F0F4F8")
                 width = max(width, min(44, len(str(cell.value or ""))))
@@ -4288,16 +4301,9 @@ def _sales_excel_bytes(df, sheet_name="Sales", format_reservations=False):
 
 def _sales_download(df, label, filename, key):
     try:
-        data = _sales_excel_bytes(df)
+        data = _sales_excel_bytes(df, format_report=True)
     except ImportError:
         st.warning("Excel export requires openpyxl. Install it in requirements.txt.")
-        csv_df = df.copy()
-        for column in csv_df.columns:
-            csv_df[column] = csv_df[column].map(
-                lambda v: "'" + v if isinstance(v, str) and (v.lstrip().startswith(("=", "+", "-", "@")) or v.startswith(("\t", "\r", "\n"))) else v
-            )
-        st.download_button("Download CSV", data=csv_df.to_csv(index=False).encode("utf-8-sig"),
-                           file_name=filename.replace(".xlsx", ".csv"), mime="text/csv", key=key + "_csv")
         return
     except Exception as exc:
         st.warning(f"Excel export could not be prepared: {exc}")
@@ -4785,21 +4791,19 @@ def admin_confirmation_detail(allocations):
     return sorted(rows, key=lambda row: row['Fecha confirmación'], reverse=True)
 
 
-def admin_download_csv(label, rows, file_name, key):
+def admin_download_excel(label, rows, file_name, key, sheet_name="Reporte"):
     if not rows:
         return
-    df = pd.DataFrame(rows)
-    # Impedir fórmulas maliciosas al abrir información de huéspedes en Excel.
-    for col in df.select_dtypes(include=['object']).columns:
-        df[col] = df[col].apply(
-            lambda value: "'" + value if isinstance(value, str)
-            and value.lstrip().startswith(('=', '+', '-', '@', '\t', '\r'))
-            else value
-        )
+    try:
+        data = _sales_excel_bytes(pd.DataFrame(rows), sheet_name=sheet_name,
+                                  format_report=True)
+    except Exception as exc:
+        st.warning(f"No se pudo preparar el archivo Excel: {exc}")
+        return
     st.download_button(
-        label, data=df.to_csv(index=False).encode('utf-8-sig'),
-        file_name=file_name, mime='text/csv', key=key,
-        use_container_width=True,
+        label, data=data, file_name=file_name,
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        key=key, use_container_width=True,
     )
 
 
@@ -5226,29 +5230,29 @@ def admin_show_quotation_dashboard(report_quotes, duplicates_omitted):
 
     st.markdown('### Cotizaciones por mes de creación')
     st.dataframe(pd.DataFrame(monthly), use_container_width=True, hide_index=True)
-    admin_download_csv('Descargar reporte mensual de cotizaciones', monthly,
-                       'casa_dorada_cotizaciones_mensual.csv', 'aq_month_csv')
+    admin_download_excel('Descargar reporte mensual de cotizaciones (Excel)', monthly,
+                       'casa_dorada_cotizaciones_mensual.xlsx', 'aq_month_xlsx', sheet_name='Cotizaciones por mes')
 
     st.markdown('### Cotizaciones por agente')
     st.dataframe(pd.DataFrame(by_agent), use_container_width=True, hide_index=True)
-    admin_download_csv('Descargar reporte de cotizaciones por agente', by_agent,
-                       'casa_dorada_cotizaciones_agentes.csv', 'aq_agent_csv')
+    admin_download_excel('Descargar reporte de cotizaciones por agente (Excel)', by_agent,
+                       'casa_dorada_cotizaciones_agentes.xlsx', 'aq_agent_xlsx', sheet_name='Cotizaciones por agente')
 
     st.markdown('### Detalle de todas las cotizaciones')
     st.dataframe(pd.DataFrame(details), hide_index=True, use_container_width=True)
-    admin_download_csv('Descargar detalle de cotizaciones', details,
-                       'casa_dorada_cotizaciones_detalle.csv', 'aq_details_csv')
+    admin_download_excel('Descargar detalle de cotizaciones (Excel)', details,
+                       'casa_dorada_cotizaciones_detalle.xlsx', 'aq_details_xlsx', sheet_name='Cotizaciones')
 
     if duplicates_omitted:
         with st.expander(f'Ver cotizaciones duplicadas omitidas ({len(duplicates_omitted)})'):
             st.caption('Información para auditoría: estas versiones siguen guardadas '
-                       'en Supabase y no participan en los indicadores ni los CSV principales.')
+                       'en Supabase y no participan en los indicadores ni los archivos Excel principales.')
             st.dataframe(pd.DataFrame(duplicates_omitted), hide_index=True,
                          use_container_width=True)
-            admin_download_csv('Descargar cotizaciones omitidas CSV',
+            admin_download_excel('Descargar cotizaciones omitidas (Excel)',
                                duplicates_omitted,
-                               'casa_dorada_cotizaciones_duplicadas.csv',
-                               'aq_duplicates_csv')
+                               'casa_dorada_cotizaciones_duplicadas.xlsx',
+                               'aq_duplicates_xlsx', sheet_name='Cotizaciones omitidas')
 
     if any(q['currency'] == 'SIN DEFINIR' for q in filtered):
         st.caption('Las cotizaciones históricas sin moneda guardada se identifican como '
@@ -5415,15 +5419,15 @@ def admin_show_revenue_dashboard(bookings, removed_count, selected_quotes):
         st.caption('Una operación puede aparecer en varios meses si tiene confirmaciones o noches '
                    'en meses distintos. No sumes los conteos mensuales para obtener operaciones únicas.')
         st.dataframe(pd.DataFrame(monthly_rows), hide_index=True, use_container_width=True)
-        admin_download_csv('Descargar reporte mensual CSV', monthly_rows,
-            'casa_dorada_revenue_mensual.csv', 'admin_monthly_csv')
+        admin_download_excel('Descargar reporte mensual (Excel)', monthly_rows,
+            'casa_dorada_revenue_mensual.xlsx', 'admin_monthly_xlsx', sheet_name='Revenue mensual')
     with tab_rooms:
         st.subheader('Producción por categoría')
         st.caption('Una venta con varias categorías puede aparecer en varias filas. '
                    'El total de operaciones únicas se muestra en el resumen.')
         st.dataframe(pd.DataFrame(category_rows), hide_index=True, use_container_width=True)
-        admin_download_csv('Descargar reporte por categoría CSV', category_rows,
-            'casa_dorada_categorias.csv', 'admin_rooms_csv')
+        admin_download_excel('Descargar reporte por categoría (Excel)', category_rows,
+            'casa_dorada_categorias.xlsx', 'admin_rooms_xlsx', sheet_name='Categorías')
     with tab_agents:
         st.subheader('¿Quién vende más?')
         choices = ['Ventas (operaciones únicas)', 'Habitaciones vendidas', 'Ingreso neto de hospedaje']
@@ -5461,8 +5465,8 @@ def admin_show_revenue_dashboard(bookings, removed_count, selected_quotes):
             'padding': {'left': 4, 'right': 85, 'top': 6, 'bottom': 4},
         }, use_container_width=True)
         st.dataframe(pd.DataFrame(ranked), hide_index=True, use_container_width=True)
-        admin_download_csv('Descargar reporte por agente CSV', ranked,
-            'casa_dorada_agentes.csv', 'admin_agents_csv')
+        admin_download_excel('Descargar reporte por agente (Excel)', ranked,
+            'casa_dorada_agentes.xlsx', 'admin_agents_xlsx', sheet_name='Ventas por agente')
     with tab_detail:
         st.subheader('Confirmaciones incluidas en el reporte')
         st.caption('Depósito y saldo son importes indicados en cada reserva, NO cobros verificados. '
@@ -5471,25 +5475,11 @@ def admin_show_revenue_dashboard(bookings, removed_count, selected_quotes):
                    'a las noches correspondientes al periodo seleccionado.')
         reservations_df = pd.DataFrame(detail_rows)
         st.dataframe(reservations_df, hide_index=True, use_container_width=True)
-        excel_col, csv_col = st.columns(2)
-        with excel_col:
-            try:
-                excel_data = _sales_excel_bytes(reservations_df, sheet_name="Reservaciones",
-                                                format_reservations=True)
-            except Exception as exc:
-                st.warning(f"No se pudo preparar el Excel de reservaciones: {exc}")
-            else:
-                st.download_button(
-                    "Descargar reservaciones (Excel)",
-                    data=excel_data,
-                    file_name=f"Casa_Dorada_Reservaciones_{currency.replace(' ', '_')}.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    key="admin_detail_xlsx",
-                    use_container_width=True,
-                )
-        with csv_col:
-            admin_download_csv('Descargar detalle de reservaciones CSV', detail_rows,
-                'casa_dorada_confirmaciones.csv', 'admin_detail_csv')
+        admin_download_excel(
+            "Descargar reservaciones (Excel)", detail_rows,
+            f"Casa_Dorada_Reservaciones_{currency.replace(' ', '_')}.xlsx",
+            "admin_detail_xlsx", sheet_name="Reservaciones",
+        )
 
 
 def admin_show_dashboard():
